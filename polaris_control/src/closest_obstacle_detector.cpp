@@ -102,26 +102,22 @@ private:
             return;
         }
 
-        // Find closest cluster centroid
+        // Find the closest point of any cluster. A wall or a door frame forms
+        // one long cluster whose centroid can lie metres away from the part the
+        // robot is about to touch, so the centroid is not used.
         int closest_cluster_idx = -1;
         double min_distance = std::numeric_limits<double>::max();
         Eigen::Vector2d closest_point;
 
         for (size_t i = 0; i < clusters.size(); ++i) {
-            // Compute cluster centroid
-            Eigen::Vector2d centroid(0, 0);
             for (const auto& p : clusters[i]) {
-                centroid += p;
-            }
-            centroid /= clusters[i].size();
-
-            // Distance from origin (robot position in laser frame)
-            double dist = centroid.norm();
-            
-            if (dist < min_distance) {
-                min_distance = dist;
-                closest_cluster_idx = i;
-                closest_point = centroid;
+                // Distance from origin (robot position in laser frame)
+                double dist = p.norm();
+                if (dist < min_distance) {
+                    min_distance = dist;
+                    closest_cluster_idx = i;
+                    closest_point = p;
+                }
             }
         }
 

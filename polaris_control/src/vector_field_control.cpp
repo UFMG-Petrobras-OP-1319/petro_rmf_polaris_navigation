@@ -22,6 +22,7 @@
 #include <vector>
 #include <cmath>
 #include <algorithm>
+#include <limits>
 #include <random>
 
 /*
@@ -55,6 +56,9 @@ private:
     double goal_hysteresis_;
     double slowdown_radius_;
     double min_tracking_speed_;
+    double passage_clearance_;   // Obstacles this far from the path ahead do not block it
+    double passage_lookahead_;   // Length of the path ahead checked against the obstacle
+    double passage_speed_;       // Speed cap while passing beside an obstacle (0 = none)
     bool flag_follow_obstacle_;
     bool closed_path_flag_;
 
@@ -130,6 +134,12 @@ private:
         goal_hysteresis_ = declare_parameter<double>("goal_hysteresis", 0.22);
         slowdown_radius_ = declare_parameter<double>("slowdown_radius", 0.6);
         min_tracking_speed_ = declare_parameter<double>("min_tracking_speed", 0.08);
+        // Narrow passages (doors): an obstacle beside the path, at least
+        // passage_clearance from it, does not trigger circumnavigation. 0 keeps
+        // the original behaviour (every close obstacle is circumnavigated).
+        passage_clearance_ = declare_parameter<double>("passage_clearance", 0.0);
+        passage_lookahead_ = declare_parameter<double>("passage_lookahead", 1.5);
+        passage_speed_ = declare_parameter<double>("passage_speed", 0.0);
 
         // Gaussian measurement-noise injection (opt-in, disabled by default)
         add_measurement_noise_ = declare_parameter<bool>("add_measurement_noise", false);
@@ -151,6 +161,8 @@ private:
         RCLCPP_INFO(get_logger(), "  switch_dist_outer (D_in^0): %.2f", switch_dist_outer_);
         RCLCPP_INFO(get_logger(), "  goal_tolerance: %.2f, slowdown_radius: %.2f, min_tracking_speed: %.2f",
             goal_tolerance_, slowdown_radius_, min_tracking_speed_);
+        RCLCPP_INFO(get_logger(), "  passage_clearance: %.2f, passage_lookahead: %.2f, passage_speed: %.2f",
+            passage_clearance_, passage_lookahead_, passage_speed_);
         RCLCPP_INFO(get_logger(), "  TF reference frame: %s, robot frame: %s", tf_reference_frame_.c_str(), tf_robot_pose_.c_str());
         RCLCPP_INFO(get_logger(), "  add_measurement_noise: %s (position: N(%.3f, %.3f), yaw: N(%.3f, %.3f))",
             add_measurement_noise_ ? "true" : "false",
@@ -270,6 +282,20 @@ private:
         
         std::pair<double, double> final_field;
 
+        // Narrow passage: the obstacle is beside the path, not on it (a door
+        // frame, a wall along a corridor). Circumnavigating it at lambda would
+        // push the robot away from a door it fits through, so follow the path,
+        // slower while the obstacle is close.
+        if (passage_clearance_ > 0.0 && dist_to_obstacle <= switch_dist_outer_ &&
+            distanceFromPathAhead(obstacle_pos_[0], obstacle_pos_[1]) >= passage_clearance_) {
+            final_field = applyPassageSpeed(field_path);
+            final_field = applyGoalSpeedSchedule(final_field);
+            RCLCPP_DEBUG_THROTTLE(get_logger(), *get_clock(), 1000,
+                "Passing beside an obstacle %.2f m away", dist_to_obstacle);
+            visualizeCommand(final_field.first, final_field.second);
+            return makeCommand(final_field.first, final_field.second);
+        }
+
         // Condition 1: Follow path (moving away from obstacle OR far enough)
         if (dot_product >= 0 || dist_to_obstacle > switch_dist_outer_) {
             final_field = field_path;
@@ -317,6 +343,62 @@ private:
         double Vy = speed_ref_ * (G * grad_D.second + H * T.second);
         
         return {Vx, Vy};
+    }
+
+    // Shortest distance from (x, y) to the path ahead of the robot, over
+    // passage_lookahead metres starting at the closest path point.
+    double distanceFromPathAhead(double x, double y) const {
+        if (path_size_ == 0) {
+            return std::numeric_limits<double>::infinity();
+        }
+        double best = std::numeric_limits<double>::infinity();
+        double travelled = 0.0;
+        int idx = std::clamp(current_closest_index_, 0, static_cast<int>(path_size_) - 1);
+        for (size_t step = 0; step < path_size_; ++step) {
+            int next = idx + 1;
+            if (next >= static_cast<int>(path_size_)) {
+                if (!closed_path_flag_) {
+                    break;
+                }
+                next = 0;
+            }
+            best = std::min(best, distancePointToSegment(
+                x, y, path_[0][idx], path_[1][idx], path_[0][next], path_[1][next]));
+            travelled += std::hypot(path_[0][next] - path_[0][idx], path_[1][next] - path_[1][idx]);
+            if (travelled >= passage_lookahead_) {
+                break;
+            }
+            idx = next;
+        }
+        if (!std::isfinite(best)) {
+            // Robot at the last point of the path: distance to that point.
+            best = std::hypot(x - path_[0][idx], y - path_[1][idx]);
+        }
+        return best;
+    }
+
+    static double distancePointToSegment(
+        double px, double py, double ax, double ay, double bx, double by) {
+        const double abx = bx - ax;
+        const double aby = by - ay;
+        const double len_sq = abx * abx + aby * aby;
+        double t = 0.0;
+        if (len_sq > 1e-12) {
+            t = std::clamp(((px - ax) * abx + (py - ay) * aby) / len_sq, 0.0, 1.0);
+        }
+        return std::hypot(px - (ax + t * abx), py - (ay + t * aby));
+    }
+
+    std::pair<double, double> applyPassageSpeed(std::pair<double, double> field) const {
+        if (passage_speed_ <= 0.0) {
+            return field;
+        }
+        const double speed = std::hypot(field.first, field.second);
+        if (speed <= passage_speed_ || speed < 1e-6) {
+            return field;
+        }
+        const double scale = passage_speed_ / speed;
+        return {field.first * scale, field.second * scale};
     }
 
     geometry_msgs::msg::Vector3 makeCommand(double vx, double vy) {

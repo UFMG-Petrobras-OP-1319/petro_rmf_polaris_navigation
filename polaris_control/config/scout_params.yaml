@@ -27,6 +27,13 @@ controller:
     goal_hysteresis: 0.22
     slowdown_radius: 0.6
     min_tracking_speed: 0.08
+    # Doors and narrow passages: an obstacle at least passage_clearance from the
+    # path ahead is passed, not circumnavigated at lambda. Scout Mini is 0.58 m
+    # wide, so 0.36 m keeps ~7 cm between its side and a door frame on a path
+    # through the door centre (doors of 0.72 m and wider).
+    passage_clearance: 0.36
+    passage_lookahead: 1.5
+    passage_speed: 0.15
 
     add_measurement_noise: false
     noise_mean_position: 0.0
