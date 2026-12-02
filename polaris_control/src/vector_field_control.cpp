@@ -1,5 +1,6 @@
 #include "rclcpp/rclcpp.hpp"
 #include "std_msgs/msg/bool.hpp"
+#include "std_msgs/msg/string.hpp"
 #include "geometry_msgs/msg/twist.hpp"
 #include "geometry_msgs/msg/pose.hpp"
 #include "geometry_msgs/msg/point.hpp"
@@ -16,6 +17,11 @@
 #include "tf2_geometry_msgs/tf2_geometry_msgs.hpp"
 #include "std_srvs/srv/trigger.hpp"
 #include "geometry_msgs/msg/pose_with_covariance_stamped.hpp"
+#include "sensor_msgs/msg/point_cloud2.hpp"
+#include "sensor_msgs/point_cloud2_iterator.hpp"
+#include "tf2/LinearMath/Transform.h"
+
+#include "polaris_control/obstacle_field.hpp"
 
 
 #include <memory>
@@ -58,6 +64,27 @@ private:
     bool flag_follow_obstacle_;
     bool closed_path_flag_;
 
+    // Obstacle avoidance over a point set (obstacle_mode "point_set") or the
+    // single closest point of Nunes et al. (obstacle_mode "closest_point").
+    std::string obstacle_mode_;
+    std::string obstacle_points_topic_name_;
+    double obstacle_timeout_;
+    bool require_obstacle_data_;
+    double control_point_offset_;
+    double path_gate_lookahead_;
+    polaris_control::obstacle_field::FieldParams field_params_;
+    polaris_control::obstacle_field::GovernorParams governor_params_;
+    polaris_control::obstacle_field::AvoidanceState avoidance_state_;
+    std::vector<polaris_control::obstacle_field::Vec2> obstacle_points_;
+    std::vector<polaris_control::obstacle_field::Vec2> path_points_;
+    // Blocked supervision: no progress while an obstacle sits on the path.
+    polaris_control::obstacle_field::BlockedParams blocked_params_;
+    polaris_control::obstacle_field::ProgressMonitor progress_;
+    polaris_control::obstacle_field::BlockedSupervisor supervisor_;
+    std::vector<double> path_arc_;
+    rclcpp::Time last_obstacle_time_{0, 0, RCL_ROS_TIME};
+    bool has_obstacle_time_{false};
+
     // Gaussian measurement-noise injection (opt-in, disabled by default)
     bool add_measurement_noise_;
     double noise_mean_position_;
@@ -95,12 +122,16 @@ private:
 
     // ROS interfaces
     rclcpp::Publisher<geometry_msgs::msg::Vector3>::SharedPtr cmd_vel_pub_;
+    rclcpp::Publisher<std_msgs::msg::String>::SharedPtr status_pub_;
+    std::string status_topic_name_;
+    std::string last_status_;
     rclcpp::Publisher<visualization_msgs::msg::Marker>::SharedPtr rviz_command_pub_;
     rclcpp::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr rviz_path_pub_;
 
     rclcpp::SubscriptionBase::SharedPtr pose_sub_;
     rclcpp::Subscription<nav_msgs::msg::Path>::SharedPtr path_sub_;
     rclcpp::Subscription<geometry_msgs::msg::Point>::SharedPtr obstacle_sub_;
+    rclcpp::Subscription<sensor_msgs::msg::PointCloud2>::SharedPtr obstacle_points_sub_;
 
     rclcpp::Client<std_srvs::srv::Trigger>::SharedPtr is_path_closed_client_;
 
@@ -138,8 +169,78 @@ private:
         noise_mean_yaw_ = declare_parameter<double>("noise_mean_yaw", 0.0);
         noise_stddev_yaw_ = declare_parameter<double>("noise_stddev_yaw", 0.0);
 
+        loadObstacleParameters();
+
         closed_path_flag_ = false;
         logParameters();
+    }
+
+    void loadObstacleParameters() {
+        namespace of = polaris_control::obstacle_field;
+        const of::FieldParams fd;
+        const of::GovernorParams gd;
+        obstacle_mode_ = declare_parameter<std::string>("obstacle_mode", "closest_point");
+        if (obstacle_mode_ != "closest_point" && obstacle_mode_ != "point_set") {
+            RCLCPP_ERROR(get_logger(), "Unknown obstacle_mode '%s'; using closest_point.", obstacle_mode_.c_str());
+            obstacle_mode_ = "closest_point";
+        }
+        obstacle_points_topic_name_ = declare_parameter<std::string>("obstacle_points_topic_name", "obstacle_points");
+        // Obstacle data older than this is ignored. With require_obstacle_data the
+        // robot stops instead of driving without avoidance.
+        obstacle_timeout_ = declare_parameter<double>("obstacle_timeout", 0.5);
+        require_obstacle_data_ = declare_parameter<bool>("require_obstacle_data", false);
+        // Obstacle distances are measured from the point the follower controls.
+        control_point_offset_ = declare_parameter<double>("control_point_offset", 0.0);
+        path_gate_lookahead_ = declare_parameter<double>("path_gate_lookahead", 2.5);
+
+        auto & f = field_params_;
+        f.softmin_beta = declare_parameter<double>("softmin_beta", fd.softmin_beta);
+        f.corridor_half_width = declare_parameter<double>("corridor_half_width", fd.corridor_half_width);
+        f.gate_ramp = declare_parameter<double>("gate_ramp", fd.gate_ramp);
+        f.link_distance = declare_parameter<double>("link_distance", fd.link_distance);
+        f.heading_reach = declare_parameter<double>("heading_reach", fd.heading_reach);
+        f.memory_time = declare_parameter<double>("obstacle_memory_time", fd.memory_time);
+        f.cell_size = declare_parameter<double>("obstacle_cell_size", fd.cell_size);
+        f.side_memory_time = declare_parameter<double>("side_memory_time", fd.side_memory_time);
+        f.exit_ramp = declare_parameter<double>("exit_ramp", fd.exit_ramp);
+        f.head_on_threshold = declare_parameter<double>("head_on_threshold", fd.head_on_threshold);
+        f.detour_clearance = declare_parameter<double>("detour_clearance", fd.detour_clearance);
+        f.detour_stop = declare_parameter<double>("detour_stop", fd.detour_stop);
+
+        auto & g = governor_params_;
+        g.enabled = declare_parameter<bool>("governor_enabled", gd.enabled);
+        g.half_width = declare_parameter<double>("governor_half_width", gd.half_width);
+        g.body_extent = declare_parameter<double>("governor_body_extent", gd.body_extent);
+        g.stop_gap = declare_parameter<double>("governor_stop_gap", gd.stop_gap);
+        g.caution_gap = declare_parameter<double>("governor_caution_gap", gd.caution_gap);
+
+        const of::BlockedParams bd;
+        auto & b = blocked_params_;
+        b.enabled = declare_parameter<bool>("blocked_enabled", bd.enabled);
+        b.timeout = declare_parameter<double>("blocked_timeout", bd.timeout);
+        b.min_progress = declare_parameter<double>("blocked_min_progress", bd.min_progress);
+        b.resume_delay = declare_parameter<double>("blocked_resume_delay", bd.resume_delay);
+        // Latched state for the fleet/operator: IDLE, FOLLOWING, AVOIDING,
+        // BLOCKED, NO_OBSTACLE_DATA, GOAL_REACHED.
+        status_topic_name_ = declare_parameter<std::string>("navigation_status_topic_name", "navigation_status");
+    }
+
+    void publishStatus(const std::string & status) {
+        if (status == last_status_ || !status_pub_) {
+            return;
+        }
+        last_status_ = status;
+        std_msgs::msg::String msg;
+        msg.data = status;
+        status_pub_->publish(msg);
+    }
+
+    void syncFieldParams() {
+        field_params_.speed_ref = speed_ref_;
+        field_params_.convergence_gain = convergence_gain_;
+        field_params_.lambda = lambda_;
+        field_params_.switch_dist = switch_dist_;
+        field_params_.switch_dist_outer = switch_dist_outer_;
     }
 
     void logParameters() {
@@ -149,6 +250,17 @@ private:
         RCLCPP_INFO(get_logger(), "  lambda (avoid dist): %.2f", lambda_);
         RCLCPP_INFO(get_logger(), "  switch_dist (D_in): %.2f", switch_dist_);
         RCLCPP_INFO(get_logger(), "  switch_dist_outer (D_in^0): %.2f", switch_dist_outer_);
+        RCLCPP_INFO(get_logger(), "  obstacle_mode: %s, require_obstacle_data: %s, obstacle_timeout: %.2f s",
+            obstacle_mode_.c_str(), require_obstacle_data_ ? "true" : "false", obstacle_timeout_);
+        if (obstacle_mode_ == "point_set") {
+            RCLCPP_INFO(get_logger(), "  corridor_half_width: %.2f, control_point_offset: %.2f, governor: %s (stop %.2f / caution %.2f m)",
+                field_params_.corridor_half_width, control_point_offset_,
+                governor_params_.enabled ? "on" : "off", governor_params_.stop_gap, governor_params_.caution_gap);
+        }
+        if (flag_follow_obstacle_ && switch_dist_ <= lambda_) {
+            RCLCPP_WARN(get_logger(), "switch_dist (%.2f) should exceed lambda (%.2f) so the avoidance field can converge.",
+                switch_dist_, lambda_);
+        }
         RCLCPP_INFO(get_logger(), "  goal_tolerance: %.2f, slowdown_radius: %.2f, min_tracking_speed: %.2f",
             goal_tolerance_, slowdown_radius_, min_tracking_speed_);
         RCLCPP_INFO(get_logger(), "  TF reference frame: %s, robot frame: %s", tf_reference_frame_.c_str(), tf_robot_pose_.c_str());
@@ -179,6 +291,11 @@ private:
 
     void setupROS() {
         cmd_vel_pub_ = create_publisher<geometry_msgs::msg::Vector3>(cmd_vel_topic_name_, 10);
+        rclcpp::QoS status_qos(1);
+        status_qos.reliable();
+        status_qos.transient_local();
+        status_pub_ = create_publisher<std_msgs::msg::String>(status_topic_name_, status_qos);
+        publishStatus("IDLE");
         rviz_command_pub_ = create_publisher<visualization_msgs::msg::Marker>("visualization_command", 10);
         rviz_path_pub_ = create_publisher<visualization_msgs::msg::MarkerArray>("visualization_path", 10);
 
@@ -210,8 +327,14 @@ private:
         ref_path_qos.transient_local();
         path_sub_ = create_subscription<nav_msgs::msg::Path>(path_topic_name_, ref_path_qos, std::bind(&VectorFieldController::callbackPath, this, std::placeholders::_1));
         
-        obstacle_sub_ = create_subscription<geometry_msgs::msg::Point>(
-            closest_obstacle_topic_name_, 10, std::bind(&VectorFieldController::callbackObstacle, this, std::placeholders::_1));
+        if (obstacle_mode_ == "point_set") {
+            obstacle_points_sub_ = create_subscription<sensor_msgs::msg::PointCloud2>(
+                obstacle_points_topic_name_, rclcpp::SensorDataQoS(),
+                std::bind(&VectorFieldController::callbackObstaclePoints, this, std::placeholders::_1));
+        } else {
+            obstacle_sub_ = create_subscription<geometry_msgs::msg::Point>(
+                closest_obstacle_topic_name_, 10, std::bind(&VectorFieldController::callbackObstacle, this, std::placeholders::_1));
+        }
 
         is_path_closed_client_ = create_client<std_srvs::srv::Trigger>(is_path_closed_service_name_);
 
@@ -225,12 +348,14 @@ private:
 
         if (!has_pose_flag_) {
             RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000, "Waiting for a valid robot pose...");
+            publishStatus("IDLE");
             publishStopCommand();
             return;
         }
 
         if (!has_path_flag_ || path_size_ == 0) {
             RCLCPP_INFO_ONCE(get_logger(), "Waiting for a path to be published...");
+            publishStatus("IDLE");
             publishStopCommand();
             return;
         }
@@ -239,9 +364,16 @@ private:
         cmd_vel_pub_->publish(vel);
     }
 
+    bool obstacleDataFresh() {
+        return has_obstacle_time_ && (now() - last_obstacle_time_).seconds() <= obstacle_timeout_;
+    }
+
     // --- Main Velocity Computation with Obstacle Avoidance ---
     geometry_msgs::msg::Vector3 computeVelocityCommand() {
         if (isGoalReached()) {
+            progress_.reset();
+            supervisor_.reset();
+            publishStatus("GOAL_REACHED");
             visualizeCommand(0.0, 0.0);
             return makeCommand(0.0, 0.0);
         }
@@ -249,9 +381,32 @@ private:
         // 1. Calculate the primary path-following field (Φ in the paper)
         auto field_path = computePathFollowingField();
 
+        if (flag_follow_obstacle_ && !obstacleDataFresh()) {
+            if (require_obstacle_data_) {
+                RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000,
+                    "Stopped: no fresh obstacle data on '%s' (timeout %.2f s).",
+                    obstacle_mode_ == "point_set" ? obstacle_points_topic_name_.c_str() : closest_obstacle_topic_name_.c_str(),
+                    obstacle_timeout_);
+                // Standing still for lack of data is not being blocked.
+                progress_.reset();
+                publishStatus("NO_OBSTACLE_DATA");
+                visualizeCommand(0.0, 0.0);
+                return makeCommand(0.0, 0.0);
+            }
+            if (has_obstacle_time_) {
+                RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 5000,
+                    "Obstacle data is stale; following the path without avoidance.");
+            }
+        }
+
+        if (obstacle_mode_ == "point_set") {
+            return computePointSetCommand(field_path);
+        }
+
         // 2. Check if obstacle avoidance is disabled or if we haven't seen an obstacle yet.
         //    If so, just follow the path.
-        if (!flag_follow_obstacle_ || !has_obstacle_flag_) {
+        publishStatus("FOLLOWING");
+        if (!flag_follow_obstacle_ || !has_obstacle_flag_ || !obstacleDataFresh()) {
             field_path = applyGoalSpeedSchedule(field_path);
             visualizeCommand(field_path.first, field_path.second);
             return makeCommand(field_path.first, field_path.second);
@@ -294,6 +449,85 @@ private:
         final_field = applyGoalSpeedSchedule(final_field);
         visualizeCommand(final_field.first, final_field.second);
         return makeCommand(final_field.first, final_field.second);
+    }
+
+    // Point-set avoidance: soft-min field over the blocking obstacles, then
+    // the goal speed schedule, then the forward-speed governor.
+    geometry_msgs::msg::Vector3 computePointSetCommand(std::pair<double, double> field_path) {
+        namespace of = polaris_control::obstacle_field;
+        of::Vec2 field{field_path.first, field_path.second};
+        const double yaw = robot_euler_angles_[2];
+        const of::Vec2 heading{std::cos(yaw), std::sin(yaw)};
+        const of::Vec2 center{robot_pos_[0], robot_pos_[1]};
+        const bool active = flag_follow_obstacle_ && obstacleDataFresh();
+        bool avoiding = false;
+        std::vector<of::Vec2> ahead;
+        if (active) {
+            syncFieldParams();
+            const of::Vec2 control_point = center + control_point_offset_ * heading;
+            ahead = of::pathAhead(
+                path_points_, static_cast<size_t>(current_closest_index_), path_gate_lookahead_, closed_path_flag_);
+            const auto out = of::blendAvoidance(
+                control_point, heading, field, obstacle_points_, ahead, field_params_, avoidance_state_,
+                now().seconds());
+            if (out.entered) {
+                RCLCPP_INFO(get_logger(), "Avoiding obstacle at %.2f m, going %s.",
+                    out.distance, out.circulation > 0 ? "counter-clockwise" : "clockwise");
+            } else if (out.exited) {
+                RCLCPP_INFO(get_logger(), "Obstacle cleared; back to path following.");
+            }
+            field = out.field;
+            avoiding = out.theta < 1.0;
+        }
+        auto scheduled = applyGoalSpeedSchedule({field.x, field.y});
+        field = {scheduled.first, scheduled.second};
+        if (active) {
+            const double scale = of::governHeading(field, center, heading, obstacle_points_, governor_params_);
+            if (scale < 1.0) {
+                RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000,
+                    "Obstacle close ahead: forward speed limited to %.0f%%.", 100.0 * scale);
+            }
+            if (superviseProgress(ahead)) {
+                field = {0.0, 0.0};
+            }
+        } else {
+            // Without obstacle data nothing can be judged blocked.
+            progress_.reset();
+            supervisor_.reset();
+        }
+        if (supervisor_.blocked()) {
+            publishStatus("BLOCKED");
+        } else {
+            publishStatus(avoiding ? "AVOIDING" : "FOLLOWING");
+        }
+        visualizeCommand(field.x, field.y);
+        return makeCommand(field.x, field.y);
+    }
+
+    // Hold still instead of circling when there has been no progress along the
+    // path for blocked_timeout while an obstacle sits on it; resume once the
+    // path ahead stays clear. Returns true while blocked.
+    bool superviseProgress(const std::vector<polaris_control::obstacle_field::Vec2> & ahead) {
+        namespace of = polaris_control::obstacle_field;
+        if (!blocked_params_.enabled || path_arc_.empty()) {
+            return false;
+        }
+        const double t = now().seconds();
+        const size_t idx = std::min(static_cast<size_t>(current_closest_index_), path_arc_.size() - 1);
+        const double stall = progress_.update(
+            path_arc_[idx], path_arc_.back(), closed_path_flag_, t, blocked_params_.min_progress);
+        const bool path_blocked = of::pathBlocked(obstacle_points_, ahead, field_params_);
+        const bool was_blocked = supervisor_.blocked();
+        const bool blocked = supervisor_.update(blocked_params_, path_blocked, stall, t);
+        if (blocked && !was_blocked) {
+            RCLCPP_WARN(get_logger(),
+                "Blocked: no progress along the path for %.0f s with an obstacle on it; holding until it clears.",
+                stall);
+        } else if (!blocked && was_blocked) {
+            RCLCPP_INFO(get_logger(), "Path ahead is clear again; resuming.");
+            progress_.reset();
+        }
+        return blocked;
     }
 
     // --- Field Calculation Functions ---
@@ -607,6 +841,14 @@ private:
         }
 
         path_size_ = path_[0].size();
+        path_points_.clear();
+        for (size_t i = 0; i < path_size_; ++i) {
+            path_points_.push_back({path_[0][i], path_[1][i]});
+        }
+        avoidance_state_.reset();
+        path_arc_ = polaris_control::obstacle_field::arcLengths(path_points_);
+        progress_.reset();
+        supervisor_.reset();
         if (path_size_ == 0) {
             has_path_flag_ = false;
             closed_path_flag_ = false;
@@ -650,7 +892,46 @@ private:
         RCLCPP_INFO(get_logger(), "Received new path with %zu points. Requesting path status...", path_size_);
     }
 
+    // Obstacle points in the scan frame, moved into the control frame at the
+    // scan time (the latest transform if that is not available yet).
+    void callbackObstaclePoints(const sensor_msgs::msg::PointCloud2::SharedPtr msg) {
+        geometry_msgs::msg::TransformStamped tf_msg;
+        try {
+            tf_msg = tf_buffer_->lookupTransform(tf_reference_frame_, msg->header.frame_id, msg->header.stamp);
+        } catch (const tf2::TransformException &) {
+            try {
+                tf_msg = tf_buffer_->lookupTransform(tf_reference_frame_, msg->header.frame_id, tf2::TimePointZero);
+            } catch (const tf2::TransformException & ex) {
+                RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000,
+                    "Cannot place obstacle points (%s -> %s): %s",
+                    msg->header.frame_id.c_str(), tf_reference_frame_.c_str(), ex.what());
+                return;
+            }
+        }
+        tf2::Transform tf;
+        tf2::fromMsg(tf_msg.transform, tf);
+
+        std::vector<polaris_control::obstacle_field::Vec2> points;
+        points.reserve(msg->width * msg->height);
+        sensor_msgs::PointCloud2ConstIterator<float> it_x(*msg, "x"), it_y(*msg, "y"), it_z(*msg, "z");
+        for (; it_x != it_x.end(); ++it_x, ++it_y, ++it_z) {
+            if (!std::isfinite(*it_x) || !std::isfinite(*it_y)) {
+                continue;
+            }
+            const tf2::Vector3 w = tf * tf2::Vector3(*it_x, *it_y, *it_z);
+            points.push_back({w.x(), w.y()});
+        }
+        obstacle_points_ = polaris_control::obstacle_field::downsample(points, field_params_.cell_size);
+        last_obstacle_time_ = now();
+        if (!has_obstacle_time_) {
+            has_obstacle_time_ = true;
+            RCLCPP_INFO(get_logger(), "Receiving obstacle points on '%s'.", obstacle_points_topic_name_.c_str());
+        }
+    }
+
     void callbackObstacle(const geometry_msgs::msg::Point::SharedPtr msg) {
+        last_obstacle_time_ = now();
+        has_obstacle_time_ = true;
         obstacle_pos_[0] = msg->x;
         obstacle_pos_[1] = msg->y;
         obstacle_pos_[2] = msg->z;

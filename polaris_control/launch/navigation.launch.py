@@ -143,6 +143,7 @@ def _launch_setup(context, *_args, **_kwargs):
         'path_topic_name': 'ref_path',
         'cmd_vel_topic_name': 'vec_to_follow',
         'closest_obstacle_topic_name': 'closest_obstacle',
+        'obstacle_points_topic_name': 'obstacle_points',
         'is_path_closed_service_name': 'is_path_closed',
     }
     planner_overrides = {

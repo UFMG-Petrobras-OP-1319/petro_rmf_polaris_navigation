@@ -3,6 +3,7 @@
 import math
 import time
 
+from follower_math import unicycle_command
 from localization_guard import localization_ready
 
 from FollowerControlState import FollowerControlState
@@ -10,6 +11,7 @@ import numpy as np
 import rclpy
 from rclpy.duration import Duration
 from rclpy.node import Node
+from rclpy.signals import SignalHandlerOptions
 from rclpy.qos import QoSDurabilityPolicy
 from rclpy.qos import QoSHistoryPolicy
 from rclpy.qos import QoSProfile
@@ -46,9 +48,10 @@ class VectorFollowerNode(Node):
         self.declare_parameter('distancia_ponto_controle', 0.15)
         self.declare_parameter('const_vel', 0.3)
         self.declare_parameter('const_omega', 2.0)
-        self.declare_parameter('stuck_timeout', 3.0)
-        self.declare_parameter('escape_duration', 2.0)
-        self.declare_parameter('noise_magnitude', 0.4)
+        # Scale v and omega together at the limits (keeps the field's curvature).
+        self.declare_parameter('preserve_curvature', True)
+        # A vector older than this is not followed (the controller publishes at 20 Hz).
+        self.declare_parameter('vector_timeout_sec', 0.5)
         self.declare_parameter('control_period', 0.05)
         self.declare_parameter('cmd_vel_topic', "cmd_vel")
         self.declare_parameter('vec_to_follow_topic', "vec_to_follow")
@@ -70,9 +73,8 @@ class VectorFollowerNode(Node):
         self.distancia_ponto_controle = self.get_parameter('distancia_ponto_controle').get_parameter_value().double_value
         self.const_vel = self.get_parameter('const_vel').get_parameter_value().double_value
         self.const_omega = self.get_parameter('const_omega').get_parameter_value().double_value
-        self.STUCK_TIMEOUT = self.get_parameter('stuck_timeout').get_parameter_value().double_value
-        self.ESCAPE_DURATION = self.get_parameter('escape_duration').get_parameter_value().double_value
-        self.NOISE_MAGNITUDE = self.get_parameter('noise_magnitude').get_parameter_value().double_value
+        self.preserve_curvature = self.get_parameter('preserve_curvature').value
+        self.vector_timeout = self.get_parameter('vector_timeout_sec').value
         self.timer_period = self.get_parameter('control_period').get_parameter_value().double_value
         if self.timer_period <= 0.0:
             self.get_logger().warn("control_period must be positive; using 0.05s.")
@@ -170,10 +172,8 @@ class VectorFollowerNode(Node):
 
         # ## State variables ##
         self.current_vector = None
+        self.current_vector_time = None
         self.theta = None
-        self.stuck_timer = 0.0
-        self.escape_timer = 0.0
-        self.escape_vector = np.array([0.0, 0.0])
         self.orient_target = None
         self.robot_x = None
         self.robot_y = None
@@ -194,6 +194,7 @@ class VectorFollowerNode(Node):
     def vector_callback(self, msg):
         """Store the latest desired velocity vector and trigger STOPPED→CONTROL_POSITION."""
         self.current_vector = msg
+        self.current_vector_time = self.get_clock().now()
         if self.state == FollowerControlState.STOPPED:
             self.state = FollowerControlState.CONTROL_POSITION
             self.get_logger().info("FSM: STOPPED → CONTROL_POSITION")
@@ -444,36 +445,20 @@ class VectorFollowerNode(Node):
             )
             return
 
-        dt = self.timer_period
+        age = (self.get_clock().now() - self.current_vector_time).nanoseconds / 1e9
+        if age > self.vector_timeout:
+            # The controller went silent: do not keep driving its last vector.
+            self.cmd_vel_publisher.publish(Twist())
+            self.get_logger().warn(
+                f"CONTROL_POSITION: vector on {self.vec_to_follow_topic} is {age:.1f}s old; stopped.",
+                throttle_duration_sec=2,
+            )
+            return
 
-        x_dot = self.current_vector.x
-        y_dot = self.current_vector.y
-        psi_des = np.array([x_dot, y_dot])
-
-        if self.escape_timer > 0.0:
-            psi_des += self.escape_vector
-            self.escape_timer = max(0.0, self.escape_timer - dt)
-            if self.escape_timer == 0.0:
-                self.get_logger().info("Manobra de escape concluída.")
-
-        c, s = np.cos(self.theta), np.sin(self.theta)
-        x_dot_global = psi_des[0]
-        y_dot_global = psi_des[1]
-
-        # kp_pos scales the linear velocity command from the feedback-linearization law
-        V_final = self.kp_pos * (x_dot_global * c + y_dot_global * s)
-        w_final = (1 / self.distancia_ponto_controle) * (-x_dot_global * s + y_dot_global * c)
-
-        velocidade_desejada_significativa = np.linalg.norm(psi_des) > 0.1
-        velocidade_final_nula = abs(V_final) < 0.05
-
-        if velocidade_desejada_significativa and velocidade_final_nula and self.escape_timer == 0.0:
-            self.stuck_timer += dt
-        else:
-            self.stuck_timer = 0.0
-
-        V_final = np.clip(V_final, -self.const_vel, self.const_vel)
-        w_final = np.clip(w_final, -self.const_omega, self.const_omega)
+        V_final, w_final = unicycle_command(
+            self.current_vector.x, self.current_vector.y, self.theta,
+            self.distancia_ponto_controle, self.kp_pos, self.const_vel, self.const_omega,
+            self.preserve_curvature)
 
         twist_msg = Twist()
         twist_msg.linear.x = V_final
@@ -482,16 +467,19 @@ class VectorFollowerNode(Node):
 
 
 def main(args=None):
-    rclpy.init(args=args)
+    # Handle Ctrl-C here instead of in rclpy, so the context is still valid
+    # and the final zero cmd_vel below is actually sent.
+    rclpy.init(args=args, signal_handler_options=SignalHandlerOptions.NO)
     node = VectorFollowerNode()
     try:
         rclpy.spin(node)
     except KeyboardInterrupt:
         pass
     finally:
-        node.cmd_vel_publisher.publish(Twist())
+        if rclpy.ok():
+            node.cmd_vel_publisher.publish(Twist())
         node.destroy_node()
-        rclpy.shutdown()
+        rclpy.try_shutdown()
 
 
 if __name__ == '__main__':

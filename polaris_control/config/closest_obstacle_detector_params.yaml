@@ -9,13 +9,25 @@ closest_obstacle_detector:
     laser_frame: "livox_frame"          # Frame do laser (pode ser base_link, laser, etc)
     world_frame: "map"               # Frame global (odom ou map)
     
-    # DBSCAN Clustering Parameters
-    eps: 0.1                          # Raio de vizinhança (metros)
-    min_points: 3                     # Mínimo de pontos por cluster
-    
+    # DBSCAN Clustering Parameters (noise rejection)
+    eps: 0.1                          # Raio de vizinhança mínimo (metros)
+    eps_range_factor: 3.0             # eps cresce até 3 feixes de distância com o alcance
+    min_points: 2                     # 2: um poste fino a 2 m ocupa só 1-2 feixes de 1°
+
     # Range Filtering
     max_range: 5.0                   # Alcance máximo do laser (metros)
     min_range: 0.1                    # Alcance mínimo (evita self-collision)
+
+    # Robot footprint in the scan frame (base_link): returns inside are the
+    # robot itself. Scout Mini 0.612 x 0.58 m plus 1 cm.
+    footprint_min_x: -0.316
+    footprint_max_x: 0.316
+    footprint_min_y: -0.30
+    footprint_max_y: 0.30
+
+    # Point set for the controller's point_set mode (scan frame, every scan)
+    points_topic: "obstacle_points"
+    points_max_range: 3.0
     
     # Visualization
     publish_markers: true             # Habilitar visualização de clusters
