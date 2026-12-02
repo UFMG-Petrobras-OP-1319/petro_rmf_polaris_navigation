@@ -213,7 +213,7 @@ flowchart LR
 |---|---|---|---|
 | Planning | Clicked points (`/<robot_name>/goal_pose`), robot pose | Interpolated path (`/<robot_name>/ref_path`) | `path_from_points` |
 | Vector field | Path, pose, optional closest obstacle | Desired velocity vector (`/<robot_name>/vec_to_follow`) | `vector_field_controller` |
-| Perception | `sensor_msgs/LaserScan` | Closest obstacle point (`closest_obstacle`) | `closest_obstacle_detector` |
+| Perception | `sensor_msgs/LaserScan` | Closest obstacle point (`closest_obstacle`) and obstacle point set (`obstacle_points`) | `closest_obstacle_detector` |
 | Execution | `/<robot_name>/vec_to_follow`, robot orientation | `geometry_msgs/Twist` on `/<robot_name>/cmd_vel` | `feedback_linearization` or `follower_control` |
 
 Contract-compliant launches resolve local configured frames such as `map` and
@@ -276,15 +276,16 @@ Use **feedback_linearization** for simple go-to-path behavior. Use **follower_co
 | File | Executable | Role |
 |---|---|---|
 | [`src/vector_field_control.cpp`](../src/vector_field_control.cpp) | `vector_field_controller` | Core controller. Tracks `ref_path` with a vector field; optionally blends an obstacle-circumnavigation field ([Nunes et al., 2022](https://ieeexplore.ieee.org/document/9992435)). Publishes relative `vec_to_follow`, visualizes command and path in RViz. Runs at 20 Hz. |
-| [`src/closest_obstacle_detector.cpp`](../src/closest_obstacle_detector.cpp) | `closest_obstacle_detector` | Subscribes to `LaserScan`, clusters returns with DBSCAN, transforms to `map`, publishes the closest cluster centroid as `geometry_msgs/Point`. |
+| [`src/closest_obstacle_detector.cpp`](../src/closest_obstacle_detector.cpp) | `closest_obstacle_detector` | Subscribes to `LaserScan`, drops the robot footprint, clusters returns with DBSCAN, publishes the closest obstacle point (world frame, `geometry_msgs/Point`) and every clustered point (`obstacle_points`, scan frame, every scan). |
 
 ### Python nodes
 
 | File | Role |
 |---|---|
 | [`src/feedback_linearization.py`](../src/feedback_linearization.py) | Converts relative `vec_to_follow` → `cmd_vel` without state machine. |
-| [`src/follower_control.py`](../src/follower_control.py) | Same conversion plus FSM for stop, path clear, yaw alignment and base hold. |
+| [`src/follower_control.py`](../src/follower_control.py) | Same conversion plus FSM for stop, path clear, yaw alignment and base hold. At the limits it scales v and omega together (`preserve_curvature`), and it stops when `vec_to_follow` is older than `vector_timeout_sec`. |
 | [`src/picture_taker.py`](../src/picture_taker.py) | Takes the fleet's photos once the base is still and the gimbal on target; rules in `src/picture_rules.py`. |
+| [`scripts/avoidance_sim.py`](../scripts/avoidance_sim.py) | Closed-loop avoidance simulator (unicycle, ray-cast scan, preset worlds) used by `launch/avoidance_sim.launch.py` and `test/test_closed_loop_avoidance.py`. |
 | [`scripts/robot_simulator.py`](../scripts/robot_simulator.py) | Standalone simulator (TF + markers + fake obstacle) for offline testing. Not started by the main nav launches (commented out). |
 
 ### Configuration
@@ -327,7 +328,9 @@ Param files use ROS 2 node namespaces (`controller:`, `feedback_linearization:`,
 | `/<robot_name>/vec_to_follow` | `Vector3` | `vector_field_controller` | `feedback_linearization`, `follower_control` |
 | `/<robot_name>/cmd_vel` | `Twist` | follower nodes | Robot base driver |
 | `/<robot_name>/amcl_pose` | `PoseWithCovarianceStamped` | Localization | Controller + followers (configurable) |
-| `/<robot_name>/closest_obstacle` | `Point` | `closest_obstacle_detector` | `vector_field_controller` |
+| `/<robot_name>/closest_obstacle` | `Point` | `closest_obstacle_detector` | `vector_field_controller` (`obstacle_mode: closest_point`) |
+| `/<robot_name>/obstacle_points` | `PointCloud2` | `closest_obstacle_detector` | `vector_field_controller` (`obstacle_mode: point_set`) |
+| `/<robot_name>/navigation_status` | `String` (latched) | `vector_field_controller` | fleet / operator (`IDLE`, `FOLLOWING`, `AVOIDING`, `BLOCKED`, `NO_OBSTACLE_DATA`, `GOAL_REACHED`) |
 | `/<robot_name>/scan` | `LaserScan` | Lidar driver | `closest_obstacle_detector` |
 | `/<robot_name>/visualization_command` | `Marker` | `vector_field_controller` | RViz |
 | `/<robot_name>/visualization_path` | `MarkerArray` | `vector_field_controller` | RViz |

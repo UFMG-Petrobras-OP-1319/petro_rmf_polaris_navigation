@@ -8,6 +8,10 @@ controller:
     hardware:
       speed_ref: 0.20
       convergence_gain: 4.0
+      # On the robot, stop when the obstacle detector goes silent instead of
+      # driving without avoidance.
+      require_obstacle_data: true
+      obstacle_timeout: 0.5
 
     pose_topic_type: "TFMessage"
     pose_topic_name: "tf"
@@ -20,9 +24,36 @@ controller:
     is_path_closed_service_name: "is_path_closed"
 
     flag_follow_obstacle: true
+    # Avoid every blocking obstacle point from closest_obstacle_detector's
+    # obstacle_points (closest_point = single closest point, Nunes et al.).
+    obstacle_mode: "point_set"
+    # Distances from the controlled point (control_point_offset ahead of the
+    # body center) to obstacle surfaces: circumnavigation radius, full
+    # avoidance below switch_dist, blended up to switch_dist_outer.
     lambda: 0.6
-    switch_dist: 0.6
-    switch_dist_outer: 0.9
+    switch_dist: 0.8
+    switch_dist_outer: 1.1
+    control_point_offset: 0.15          # follower distancia_ponto_controle
+    # Points within this lateral distance of the path ahead block it. Scout
+    # Mini is 0.58 m wide (0.29 half-width); 0.30 lets it take 0.70 m passages
+    # with ~2 cm scan noise (0.65 m only with a clean scan).
+    corridor_half_width: 0.30
+    # Forward-speed governor: zero at governor_stop_gap from the bumper, full
+    # beyond governor_caution_gap, within governor_half_width of the heading.
+    governor_enabled: true
+    governor_half_width: 0.30
+    governor_body_extent: 0.32
+    governor_stop_gap: 0.08
+    governor_caution_gap: 0.45
+    # Hold still (status BLOCKED on navigation_status) after blocked_timeout s
+    # without blocked_min_progress m of progress along the path while an
+    # obstacle sits on it; resume once the path ahead is clear for
+    # blocked_resume_delay s. Successful detours stall <= ~10 s in simulation;
+    # the webrtc goal navigator gives up after 30 s without progress.
+    blocked_enabled: true
+    blocked_timeout: 20.0
+    blocked_min_progress: 0.10
+    blocked_resume_delay: 2.0
     goal_tolerance: 0.15
     goal_hysteresis: 0.22
     slowdown_radius: 0.6
@@ -66,6 +97,10 @@ follower_control:
     clear_planner_service: "clear_planner"
     kp_pos: 1.0
     kp_orient: 1.0
+    # Scale v and omega together at the limits, keeping the vector field's
+    # curvature (false: clip each independently, the old behaviour).
+    preserve_curvature: true
+    vector_timeout_sec: 0.5
     hardware:
       const_vel: 0.20
       const_omega: 1.0
