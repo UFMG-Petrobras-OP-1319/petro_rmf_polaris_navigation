@@ -85,6 +85,13 @@ struct FieldParams
   double memory_time{4.0};
   double cell_size{0.05};
   double side_memory_time{3.0};
+  // The side is reused only for the same object: its closest blocking point
+  // within side_memory_radius of where avoidance last ended. 0 reuses it for
+  // whatever is met next (the old behaviour).
+  double side_memory_radius{0.0};
+  // How long after avoidance ends the side barrier (detour_clearance) stays
+  // on. Negative: side_memory_time.
+  double detour_barrier_time{-1.0};
   // Avoidance fades out as the path field turns away from the obstacle:
   // fully off once cos(angle) >= 0, fully on below -exit_ramp.
   double exit_ramp{0.2};
@@ -272,6 +279,7 @@ struct SoftMin
   double distance{std::numeric_limits<double>::infinity()};
   Vec2 direction{};       // unit, from the obstacles toward p
   double gradient_norm{0.0};
+  Vec2 nearest{};         // closest gated point
 };
 
 // D = -(1/beta) log sum_i g_i exp(-beta d_i); grad D = sum_i w_i n_i.
@@ -315,6 +323,7 @@ inline SoftMin softMinDistance(
   // Obstacles on opposite sides cancel the gradient; fall back to the nearest
   // point so the direction stays defined.
   out.direction = out.gradient_norm > 0.2 ? unit(grad) : unit(p - points[i_min]);
+  out.nearest = points[i_min];
   return out;
 }
 
@@ -366,6 +375,9 @@ struct AvoidanceState
   int circulation{0};   // 0 while not avoiding
   int last_circulation{0};
   double last_exit_time{-1e9};
+  // Closest blocking point of the object being (or last) avoided.
+  Vec2 anchor{};
+  bool has_anchor{false};
   // Blocking points of recent cycles and when each was last confirmed.
   std::vector<Vec2> memory;
   std::vector<double> memory_time;
@@ -474,7 +486,9 @@ inline AvoidanceOutput blendAvoidance(
     }
     state.circulation = 0;
     out.theta = 1.0;
-    if (now - state.last_exit_time <= fp.side_memory_time) {
+    const double barrier_time =
+      fp.detour_barrier_time >= 0.0 ? fp.detour_barrier_time : fp.side_memory_time;
+    if (now - state.last_exit_time <= barrier_time) {
       sideBarrier(out.field, p, points, fp);
     }
     return out;
@@ -482,12 +496,17 @@ inline AvoidanceOutput blendAvoidance(
 
   if (state.circulation == 0) {
     // Going back to the same object soon after leaving it: keep the side, so
-    // the robot does not turn around halfway.
-    state.circulation =
-      (state.last_circulation != 0 && now - state.last_exit_time <= fp.side_memory_time) ?
+    // the robot does not turn around halfway or swap sides at every re-entry.
+    const bool recent = state.last_circulation != 0 &&
+      now - state.last_exit_time <= fp.side_memory_time;
+    const bool same_object = fp.side_memory_radius <= 0.0 ||
+      (state.has_anchor && norm(sm.nearest - state.anchor) <= fp.side_memory_radius);
+    state.circulation = (recent && same_object) ?
       state.last_circulation : chooseCirculation(p, sm.direction, phi_unit, points, fp);
     out.entered = true;
   }
+  state.anchor = sm.nearest;
+  state.has_anchor = true;
   out.circulation = state.circulation;
   out.theta = theta;
 

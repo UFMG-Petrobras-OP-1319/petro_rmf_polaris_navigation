@@ -75,7 +75,7 @@ def test_hardware_uses_the_hikvision_driver(launch_module, params_file):
     if params_file == 'scout_params.yaml':
         assert parameters['inspection.return_to_forward']
         assert parameters['inspection.forward_pan_rad'] == 0.0
-        assert parameters['inspection.forward_tilt_rad'] == 0.0
+        assert parameters['inspection.forward_tilt_rad'] == 0.261799
         assert parameters['inspection.forward_zoom'] == 1.0
         assert parameters['inspection.aim_pan_cmd_topic'] == 'pan_camera_cmd'
         assert parameters['inspection.aim_tilt_cmd_topic'] == 'tilt_camera_cmd'

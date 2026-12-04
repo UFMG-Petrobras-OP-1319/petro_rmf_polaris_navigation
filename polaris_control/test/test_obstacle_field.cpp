@@ -322,6 +322,35 @@ TEST(Circulation, HeadOnPicksFreerSide)
   EXPECT_EQ(c, 1);
 }
 
+// Re-entering avoidance near where it last ended keeps the side even where a
+// fresh choice would pick the other one; a different object is chosen afresh.
+TEST(Circulation, SideMemoryIsPerObject)
+{
+  of::FieldParams fp;
+  fp.side_memory_time = 8.0;
+  fp.side_memory_radius = 0.5;
+  const std::vector<Vec2> path{{0.0, 0.0}, {5.0, 0.0}};
+  // Obstacle on the path just ahead, clutter on the left (+y): a fresh choice
+  // is counter-clockwise (+1, toward -y), as in HeadOnPicksFreerSide.
+  const std::vector<Vec2> pts{{0.5, 0.0}, {0.3, 0.8}, {0.6, 0.8}};
+  const auto enter = [&](Vec2 anchor) {
+      of::AvoidanceState st;
+      st.last_circulation = -1;
+      st.last_exit_time = 9.0;
+      st.anchor = anchor;
+      st.has_anchor = true;
+      return of::blendAvoidance({0.0, 0.0}, {1.0, 0.0}, {1.0, 0.0}, pts, path, fp, st, 10.0);
+    };
+  const auto same = enter({0.55, 0.05});
+  ASSERT_TRUE(same.entered);
+  EXPECT_EQ(same.circulation, -1);
+  const auto other = enter({0.5, 0.76});   // e.g. the opposite door jamb
+  ASSERT_TRUE(other.entered);
+  EXPECT_EQ(other.circulation, 1);
+  fp.side_memory_radius = 0.0;             // old behaviour: reuse for anything
+  EXPECT_EQ(enter({3.0, 3.0}).circulation, -1);
+}
+
 TEST(Governor, StopsTowardObstacleButKeepsSteering)
 {
   of::GovernorParams gp;

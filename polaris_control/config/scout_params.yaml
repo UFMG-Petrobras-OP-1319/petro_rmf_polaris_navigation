@@ -30,21 +30,32 @@ controller:
     # Distances from the controlled point (control_point_offset ahead of the
     # body center) to obstacle surfaces: circumnavigation radius, full
     # avoidance below switch_dist, blended up to switch_dist_outer.
-    lambda: 0.6
-    switch_dist: 0.8
-    switch_dist_outer: 1.1
+    lambda: 0.40
+    switch_dist: 0.55
+    switch_dist_outer: 0.75
     control_point_offset: 0.15          # follower distancia_ponto_controle
     # Points within this lateral distance of the path ahead block it. Scout
     # Mini is 0.58 m wide (0.29 half-width); 0.30 lets it take 0.70 m passages
     # with ~2 cm scan noise (0.65 m only with a clean scan).
-    corridor_half_width: 0.30
+    corridor_half_width: 0.27
     # Forward-speed governor: zero at governor_stop_gap from the bumper, full
     # beyond governor_caution_gap, within governor_half_width of the heading.
     governor_enabled: true
-    governor_half_width: 0.30
+    governor_half_width: 0.27
     governor_body_extent: 0.32
-    governor_stop_gap: 0.08
-    governor_caution_gap: 0.45
+    governor_stop_gap: 0.05
+    governor_caution_gap: 0.3
+    heading_reach: 0.25
+    detour_clearance: 0.42
+    detour_stop: 0.34
+    # Keep the avoidance side for the same object (closest blocking point
+    # within side_memory_radius of where avoidance last ended) for
+    # side_memory_time s, so re-entries do not swap sides; another object
+    # (e.g. the other door frame) is chosen afresh. The side barrier stays
+    # off after avoidance ends (detour_barrier_time 0), as before.
+    side_memory_time: 8.0
+    side_memory_radius: 0.5
+    detour_barrier_time: 0.0
     # Hold still (status BLOCKED on navigation_status) after blocked_timeout s
     # without blocked_min_progress m of progress along the path while an
     # obstacle sits on it; resume once the path ahead is clear for
@@ -102,7 +113,7 @@ follower_control:
     preserve_curvature: true
     vector_timeout_sec: 0.5
     hardware:
-      const_vel: 0.20
+      const_vel: 0.30
       const_omega: 1.0
 
 
@@ -177,12 +188,13 @@ picture_taker:
         service: "hk_camera_rtsp_pub/take_photo"
         settle_sec: 3.0             # allow PTZ vibration/autofocus and RTSP lag to settle
         joint_state_topic: "hk_camera_ptz/joint_states"
-        # Hardware PTZ coordinates are software-zeroed in hk_camera using the
-        # persisted 160/15 raw mount offsets; photo home is logical 0/0/1x.
+        # Hardware PTZ joints are relative to the camera base (pitched 15 deg
+        # forward-down, as in the simulation and the Frota fleet): pan 0 = raw 160 deg,
+        # tilt 0 = raw 0. The forward, level photo home is raw 160/15 = 0/0.261799/1x.
         return_to_forward: true
         forward_pose_calibrated: true
         forward_pan_rad: 0.0
-        forward_tilt_rad: 0.0
+        forward_tilt_rad: 0.261799
         forward_zoom: 1.0
         aim_pan_cmd_topic: "pan_camera_cmd"
         aim_tilt_cmd_topic: "tilt_camera_cmd"

@@ -76,6 +76,13 @@ private:
     polaris_control::obstacle_field::GovernorParams governor_params_;
     polaris_control::obstacle_field::AvoidanceState avoidance_state_;
     std::vector<polaris_control::obstacle_field::Vec2> obstacle_points_;
+    // Optional separate point set for the forward-speed governor only (e.g.
+    // every scan point while avoidance sees a map-filtered set). Empty topic:
+    // the governor uses obstacle_points_.
+    std::string governor_points_topic_name_;
+    std::vector<polaris_control::obstacle_field::Vec2> governor_points_;
+    rclcpp::Time last_governor_time_{0, 0, RCL_ROS_TIME};
+    bool has_governor_time_{false};
     std::vector<polaris_control::obstacle_field::Vec2> path_points_;
     // Blocked supervision: no progress while an obstacle sits on the path.
     polaris_control::obstacle_field::BlockedParams blocked_params_;
@@ -132,6 +139,7 @@ private:
     rclcpp::Subscription<nav_msgs::msg::Path>::SharedPtr path_sub_;
     rclcpp::Subscription<geometry_msgs::msg::Point>::SharedPtr obstacle_sub_;
     rclcpp::Subscription<sensor_msgs::msg::PointCloud2>::SharedPtr obstacle_points_sub_;
+    rclcpp::Subscription<sensor_msgs::msg::PointCloud2>::SharedPtr governor_points_sub_;
 
     rclcpp::Client<std_srvs::srv::Trigger>::SharedPtr is_path_closed_client_;
 
@@ -185,6 +193,7 @@ private:
             obstacle_mode_ = "closest_point";
         }
         obstacle_points_topic_name_ = declare_parameter<std::string>("obstacle_points_topic_name", "obstacle_points");
+        governor_points_topic_name_ = declare_parameter<std::string>("governor_points_topic_name", "");
         // Obstacle data older than this is ignored. With require_obstacle_data the
         // robot stops instead of driving without avoidance.
         obstacle_timeout_ = declare_parameter<double>("obstacle_timeout", 0.5);
@@ -202,6 +211,8 @@ private:
         f.memory_time = declare_parameter<double>("obstacle_memory_time", fd.memory_time);
         f.cell_size = declare_parameter<double>("obstacle_cell_size", fd.cell_size);
         f.side_memory_time = declare_parameter<double>("side_memory_time", fd.side_memory_time);
+        f.side_memory_radius = declare_parameter<double>("side_memory_radius", fd.side_memory_radius);
+        f.detour_barrier_time = declare_parameter<double>("detour_barrier_time", fd.detour_barrier_time);
         f.exit_ramp = declare_parameter<double>("exit_ramp", fd.exit_ramp);
         f.head_on_threshold = declare_parameter<double>("head_on_threshold", fd.head_on_threshold);
         f.detour_clearance = declare_parameter<double>("detour_clearance", fd.detour_clearance);
@@ -331,6 +342,13 @@ private:
             obstacle_points_sub_ = create_subscription<sensor_msgs::msg::PointCloud2>(
                 obstacle_points_topic_name_, rclcpp::SensorDataQoS(),
                 std::bind(&VectorFieldController::callbackObstaclePoints, this, std::placeholders::_1));
+            if (!governor_points_topic_name_.empty() && governor_points_topic_name_ != obstacle_points_topic_name_) {
+                governor_points_sub_ = create_subscription<sensor_msgs::msg::PointCloud2>(
+                    governor_points_topic_name_, rclcpp::SensorDataQoS(),
+                    std::bind(&VectorFieldController::callbackGovernorPoints, this, std::placeholders::_1));
+                RCLCPP_INFO(get_logger(), "  governor brakes for '%s' (avoidance uses '%s')",
+                    governor_points_topic_name_.c_str(), obstacle_points_topic_name_.c_str());
+            }
         } else {
             obstacle_sub_ = create_subscription<geometry_msgs::msg::Point>(
                 closest_obstacle_topic_name_, 10, std::bind(&VectorFieldController::callbackObstacle, this, std::placeholders::_1));
@@ -482,7 +500,7 @@ private:
         auto scheduled = applyGoalSpeedSchedule({field.x, field.y});
         field = {scheduled.first, scheduled.second};
         if (active) {
-            const double scale = of::governHeading(field, center, heading, obstacle_points_, governor_params_);
+            const double scale = of::governHeading(field, center, heading, governorPoints(), governor_params_);
             if (scale < 1.0) {
                 RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000,
                     "Obstacle close ahead: forward speed limited to %.0f%%.", 100.0 * scale);
@@ -894,7 +912,10 @@ private:
 
     // Obstacle points in the scan frame, moved into the control frame at the
     // scan time (the latest transform if that is not available yet).
-    void callbackObstaclePoints(const sensor_msgs::msg::PointCloud2::SharedPtr msg) {
+    // Points in the control frame (downsampled); false if no transform.
+    bool pointsInControlFrame(const sensor_msgs::msg::PointCloud2 & cloud,
+                              std::vector<polaris_control::obstacle_field::Vec2> & out) {
+        const auto * msg = &cloud;
         geometry_msgs::msg::TransformStamped tf_msg;
         try {
             tf_msg = tf_buffer_->lookupTransform(tf_reference_frame_, msg->header.frame_id, msg->header.stamp);
@@ -905,7 +926,7 @@ private:
                 RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000,
                     "Cannot place obstacle points (%s -> %s): %s",
                     msg->header.frame_id.c_str(), tf_reference_frame_.c_str(), ex.what());
-                return;
+                return false;
             }
         }
         tf2::Transform tf;
@@ -921,12 +942,37 @@ private:
             const tf2::Vector3 w = tf * tf2::Vector3(*it_x, *it_y, *it_z);
             points.push_back({w.x(), w.y()});
         }
-        obstacle_points_ = polaris_control::obstacle_field::downsample(points, field_params_.cell_size);
+        out = polaris_control::obstacle_field::downsample(points, field_params_.cell_size);
+        return true;
+    }
+
+    void callbackObstaclePoints(const sensor_msgs::msg::PointCloud2::SharedPtr msg) {
+        if (!pointsInControlFrame(*msg, obstacle_points_)) {
+            return;
+        }
         last_obstacle_time_ = now();
         if (!has_obstacle_time_) {
             has_obstacle_time_ = true;
             RCLCPP_INFO(get_logger(), "Receiving obstacle points on '%s'.", obstacle_points_topic_name_.c_str());
         }
+    }
+
+    void callbackGovernorPoints(const sensor_msgs::msg::PointCloud2::SharedPtr msg) {
+        if (!pointsInControlFrame(*msg, governor_points_)) {
+            return;
+        }
+        last_governor_time_ = now();
+        has_governor_time_ = true;
+    }
+
+    // The governor's own point set while it is fresh; the avoidance set otherwise
+    // (never less braking than without a governor topic).
+    const std::vector<polaris_control::obstacle_field::Vec2> & governorPoints() {
+        if (governor_points_sub_ && has_governor_time_ &&
+            (now() - last_governor_time_).seconds() <= obstacle_timeout_) {
+            return governor_points_;
+        }
+        return obstacle_points_;
     }
 
     void callbackObstacle(const geometry_msgs::msg::Point::SharedPtr msg) {
