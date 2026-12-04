@@ -8,6 +8,9 @@
 #include "tf2_ros/buffer.h"
 #include "tf2_geometry_msgs/tf2_geometry_msgs.hpp"
 #include <Eigen/Dense>
+#include <cstdint>
+#include <deque>
+#include <unordered_set>
 #include <vector>
 #include <cmath>
 
@@ -21,8 +24,11 @@ Enio Moreira Silva Júnior, <eniomoreirasilva@gmail.com>
 
 Node: Closest Obstacle Detector
 Description: Detector for 2D LaserScan data
-             Converts scan to points, drops the robot's own footprint, clusters
-             with DBSCAN (neighbourhood growing with range) to reject noise.
+             Converts scan to points, drops the robot's own footprint, drops
+             veil (mixed-pixel) returns between an edge and the background,
+             keeps only returns that persist across scans in the world frame
+             (static surroundings), and clusters with DBSCAN (neighbourhood
+             growing with range) to reject the remaining noise.
 Input: sensor_msgs/msg/LaserScan
 Output: geometry_msgs/msg/Point (closest obstacle point, world frame; legacy
         single-obstacle controller mode)
@@ -46,6 +52,10 @@ public:
         RCLCPP_INFO(get_logger(), "  DBSCAN eps: %.3f m", eps_);
         RCLCPP_INFO(get_logger(), "  DBSCAN min_points: %d", min_points_);
         RCLCPP_INFO(get_logger(), "  Max range: %.2f m", max_range_);
+        RCLCPP_INFO(get_logger(), "  Footprint filter: %s, shadow filter: %s (%.1f deg, %d beams), persistence: %d of %d scans @ %.2f m",
+            footprint_max_x_ > footprint_min_x_ ? "on" : "off",
+            shadow_filter_ ? "on" : "off", shadow_min_angle_ * 180.0 / M_PI, shadow_window_,
+            persistence_min_hits_, persistence_scans_, persistence_cell_);
     }
 
 private:
@@ -65,6 +75,20 @@ private:
     double max_range_;              // Maximum laser range to consider
     double min_range_;              // Minimum laser range to consider
     bool publish_markers_;
+    // Veil filter: a return is dropped when the segment to a nearer neighbour
+    // within shadow_window beams is within shadow_min_angle of its beam.
+    bool shadow_filter_;
+    double shadow_min_angle_;       // rad
+    int shadow_window_;
+    // Persistence filter: keep a return only if its world cell (or one next
+    // to it) was also hit in persistence_min_hits - 1 of the previous
+    // persistence_scans - 1 scans. persistence_scans <= 1 disables it.
+    int persistence_scans_;
+    int persistence_min_hits_;
+    double persistence_cell_;
+    std::string persistence_frame_;
+    double persistence_min_keep_;   // below this kept fraction: frame jump, pass through
+    std::deque<std::unordered_set<std::uint64_t>> history_;
     
     // ROS interfaces
     rclcpp::Subscription<sensor_msgs::msg::LaserScan>::SharedPtr scan_sub_;
@@ -95,6 +119,16 @@ private:
         max_range_ = declare_parameter<double>("max_range", 10.0);
         min_range_ = declare_parameter<double>("min_range", 0.1);
         publish_markers_ = declare_parameter<bool>("publish_markers", true);
+        shadow_filter_ = declare_parameter<bool>("shadow_filter", false);
+        shadow_min_angle_ = declare_parameter<double>("shadow_min_angle_deg", 10.0) * M_PI / 180.0;
+        shadow_window_ = declare_parameter<int>("shadow_window", 2);
+        persistence_scans_ = declare_parameter<int>("persistence_scans", 1);
+        persistence_min_hits_ = declare_parameter<int>("persistence_min_hits", 2);
+        persistence_cell_ = declare_parameter<double>("persistence_cell", 0.05);
+        // Empty: world_frame. A smooth frame (odom) avoids dropouts when the
+        // localization correction jumps.
+        persistence_frame_ = declare_parameter<std::string>("persistence_frame", "");
+        persistence_min_keep_ = declare_parameter<double>("persistence_min_keep", 0.3);
     }
 
     void setupROS() {
@@ -111,6 +145,7 @@ private:
         // Convert LaserScan to 2D points
         std::vector<Eigen::Vector2d> points;
         laserScanToPoints(msg, points);
+        persistenceFilter(msg->header, points);
 
         // Perform DBSCAN clustering (empty input gives no clusters)
         std::vector<std::vector<Eigen::Vector2d>> clusters = dbscanClustering(points);
@@ -195,31 +230,157 @@ private:
 
     void laserScanToPoints(const sensor_msgs::msg::LaserScan::SharedPtr& scan,
                           std::vector<Eigen::Vector2d>& points) {
-        float angle = scan->angle_min;
         point_eps_.clear();
         const double angle_step = std::abs(scan->angle_increment);
+        const size_t n = scan->ranges.size();
 
-        for (size_t i = 0; i < scan->ranges.size(); ++i) {
-            float range = scan->ranges[i];
-            
-            // Filter invalid ranges
-            if (std::isfinite(range) && 
-                range >= min_range_ && 
+        std::vector<char> valid(n, 0);
+        for (size_t i = 0; i < n; ++i) {
+            const float range = scan->ranges[i];
+            valid[i] = std::isfinite(range) &&
+                range >= min_range_ &&
                 range <= max_range_ &&
-                range >= scan->range_min && 
-                range <= scan->range_max) {
-                
-                // Convert polar to cartesian
-                double x = range * std::cos(angle);
-                double y = range * std::sin(angle);
-                if (!insideFootprint(x, y)) {
-                    points.emplace_back(x, y);
-                    // Neighbouring beams spread apart with range; keep them linked.
-                    point_eps_.push_back(std::max(eps_, eps_range_factor_ * range * angle_step));
+                range >= scan->range_min &&
+                range <= scan->range_max;
+        }
+
+        for (size_t i = 0; i < n; ++i) {
+            if (!valid[i]) {
+                continue;
+            }
+            const double range = scan->ranges[i];
+            if (shadow_filter_ && isVeil(scan, valid, i)) {
+                continue;
+            }
+            const double angle = scan->angle_min + static_cast<double>(i) * scan->angle_increment;
+            const double x = range * std::cos(angle);
+            const double y = range * std::sin(angle);
+            if (!insideFootprint(x, y)) {
+                points.emplace_back(x, y);
+                // Neighbouring beams spread apart with range; keep them linked.
+                point_eps_.push_back(std::max(eps_, eps_range_factor_ * range * angle_step));
+            }
+        }
+    }
+
+    // Mixed-pixel returns at a depth edge lie almost along the beam, between
+    // the foreground edge and the background. A return is a veil when the
+    // segment to a nearer neighbouring return makes less than
+    // shadow_min_angle with its own beam. The foreground edge itself has no
+    // nearer neighbour on that side and is kept.
+    bool isVeil(const sensor_msgs::msg::LaserScan::SharedPtr& scan,
+                const std::vector<char>& valid, size_t i) const {
+        const double r1 = scan->ranges[i];
+        const double step = std::abs(scan->angle_increment);
+        const int n = static_cast<int>(scan->ranges.size());
+        for (int k = 1; k <= shadow_window_; ++k) {
+            for (int j : {static_cast<int>(i) - k, static_cast<int>(i) + k}) {
+                if (j < 0 || j >= n || !valid[j]) {
+                    continue;
+                }
+                const double r2 = scan->ranges[j];
+                if (r2 >= r1) {
+                    continue;
+                }
+                const double included = k * step;
+                // Angle at the far return between its beam (back toward the
+                // sensor) and the segment to the nearer return.
+                const double angle = std::atan2(r2 * std::sin(included), r1 - r2 * std::cos(included));
+                if (std::abs(angle) < shadow_min_angle_) {
+                    return true;
                 }
             }
-            
-            angle += scan->angle_increment;
+        }
+        return false;
+    }
+
+    static std::uint64_t cellKey(std::int64_t ix, std::int64_t iy) {
+        return (static_cast<std::uint64_t>(static_cast<std::uint32_t>(ix)) << 32) |
+               static_cast<std::uint32_t>(iy);
+    }
+
+    // Static surroundings: a real surface is hit again scan after scan at the
+    // same world position; veil, phantom and speckle returns are not. Without a
+    // transform the scan passes unfiltered and the history restarts.
+    void persistenceFilter(const std_msgs::msg::Header& header, std::vector<Eigen::Vector2d>& points) {
+        if (persistence_scans_ <= 1 || persistence_min_hits_ <= 1 || persistence_cell_ <= 0.0) {
+            return;
+        }
+        const std::string& frame = persistence_frame_.empty() ? world_frame_ : persistence_frame_;
+        // Never wait: the odometry transform for the scan stamp often arrives
+        // after the scan, and blocking here drops scans. The latest pose is
+        // a few cm off at walking speed, inside the one-cell tolerance.
+        geometry_msgs::msg::TransformStamped tf;
+        try {
+            tf = tf_buffer_->lookupTransform(frame, header.frame_id, header.stamp);
+        } catch (tf2::TransformException&) {
+            try {
+                tf = tf_buffer_->lookupTransform(frame, header.frame_id, tf2::TimePointZero);
+            } catch (tf2::TransformException& ex) {
+                RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 5000,
+                    "Persistence filter off for this scan (no %s <- %s): %s",
+                    frame.c_str(), header.frame_id.c_str(), ex.what());
+                history_.clear();
+                return;
+            }
+        }
+        const auto& q = tf.transform.rotation;
+        const double yaw = std::atan2(2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z));
+        const double c = std::cos(yaw), s = std::sin(yaw);
+        const double tx = tf.transform.translation.x, ty = tf.transform.translation.y;
+
+        std::unordered_set<std::uint64_t> current;
+        std::vector<std::pair<std::int64_t, std::int64_t>> cells(points.size());
+        for (size_t i = 0; i < points.size(); ++i) {
+            const double wx = tx + c * points[i].x() - s * points[i].y();
+            const double wy = ty + s * points[i].x() + c * points[i].y();
+            cells[i] = {static_cast<std::int64_t>(std::floor(wx / persistence_cell_)),
+                        static_cast<std::int64_t>(std::floor(wy / persistence_cell_))};
+            current.insert(cellKey(cells[i].first, cells[i].second));
+        }
+
+        // Too little history yet (start, or after a transform gap): pass through.
+        if (static_cast<int>(history_.size()) >= persistence_min_hits_ - 1) {
+            std::vector<Eigen::Vector2d> kept;
+            std::vector<double> kept_eps;
+            kept.reserve(points.size());
+            for (size_t i = 0; i < points.size(); ++i) {
+                int hits = 1;
+                for (const auto& past : history_) {
+                    bool seen = false;
+                    for (int dx = -1; dx <= 1 && !seen; ++dx) {
+                        for (int dy = -1; dy <= 1 && !seen; ++dy) {
+                            seen = past.count(cellKey(cells[i].first + dx, cells[i].second + dy)) > 0;
+                        }
+                    }
+                    hits += seen;
+                }
+                if (hits >= persistence_min_hits_) {
+                    kept.push_back(points[i]);
+                    if (i < point_eps_.size()) {
+                        kept_eps.push_back(point_eps_[i]);
+                    }
+                }
+            }
+            // Static surroundings keep most returns. Losing most of them at
+            // once means the frame jumped (relocalization), not that the
+            // world emptied: pass this scan through and start over rather
+            // than report the surroundings clear.
+            if (points.size() >= 10 &&
+                static_cast<double>(kept.size()) < persistence_min_keep_ * static_cast<double>(points.size())) {
+                RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 5000,
+                    "Persistence filter kept only %zu of %zu returns; assuming a %s jump and passing the scan through.",
+                    kept.size(), points.size(), frame.c_str());
+                history_.clear();
+            } else {
+                points.swap(kept);
+                point_eps_.swap(kept_eps);
+            }
+        }
+
+        history_.push_front(std::move(current));
+        while (static_cast<int>(history_.size()) > persistence_scans_ - 1) {
+            history_.pop_back();
         }
     }
 
