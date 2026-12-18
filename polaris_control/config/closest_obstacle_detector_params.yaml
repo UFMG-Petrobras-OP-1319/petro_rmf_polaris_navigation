@@ -1,21 +1,54 @@
-closest_obstacle_detector:
+# "/**/" makes the section apply in any namespace (/<robot>/closest_obstacle_detector):
+# a bare node-name key is silently ignored there and every value falls back to
+# the code defaults (footprint filter off).
+/**/closest_obstacle_detector:
   ros__parameters:
     # Input/Output Topics
-    input_topic: "/scan"
+    input_topic: "scan"
     output_topic: "closest_obstacle"
-    visualization_topic: "/obstacle_clusters"
+    visualization_topic: "obstacle_clusters"
     
     # Frame IDs
     laser_frame: "livox_frame"          # Frame do laser (pode ser base_link, laser, etc)
     world_frame: "map"               # Frame global (odom ou map)
     
-    # DBSCAN Clustering Parameters
-    eps: 0.1                          # Raio de vizinhança (metros)
-    min_points: 3                     # Mínimo de pontos por cluster
-    
+    # DBSCAN Clustering Parameters (noise rejection)
+    eps: 0.1                          # Raio de vizinhança mínimo (metros)
+    eps_range_factor: 3.0             # eps cresce até 3 feixes de distância com o alcance
+    min_points: 2                     # 2: um poste fino a 2 m ocupa só 1-2 feixes de 1°
+
     # Range Filtering
     max_range: 5.0                   # Alcance máximo do laser (metros)
     min_range: 0.1                    # Alcance mínimo (evita self-collision)
+
+    # Robot footprint in the scan frame (base_link): returns inside are the
+    # robot itself. Scout Mini 0.612 x 0.58 m plus 1 cm.
+    footprint_min_x: -0.316
+    footprint_max_x: 0.316
+    footprint_min_y: -0.30
+    footprint_max_y: 0.30
+
+    # Veil (mixed-pixel) filter: returns strung along the beam between a
+    # door-frame edge and the background. A return is dropped when the
+    # segment to a nearer return within shadow_window beams is less than
+    # shadow_min_angle_deg off its own beam (the edge itself is kept).
+    shadow_filter: true
+    shadow_min_angle_deg: 10.0
+    shadow_window: 2
+    # Persistence filter for mostly static surroundings: a return is kept
+    # only if its 5 cm world cell (or a neighbour) was hit in at least
+    # persistence_min_hits of the last persistence_scans scans, so one-scan
+    # speckle and veil returns never reach the controller. Costs one scan
+    # (~0.1 s) of latency for new obstacles. persistence_frame (empty: the
+    # world_frame) should be a smooth frame; the robot launch sets odom.
+    persistence_scans: 3
+    persistence_min_hits: 2
+    persistence_cell: 0.05
+    persistence_min_keep: 0.3
+
+    # Point set for the controller's point_set mode (scan frame, every scan)
+    points_topic: "obstacle_points"
+    points_max_range: 3.0
     
     # Visualization
     publish_markers: true             # Habilitar visualização de clusters

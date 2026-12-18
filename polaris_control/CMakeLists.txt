@@ -44,6 +44,8 @@ find_package(visualization_msgs REQUIRED)
 
 # Define the executable
 add_executable(vector_field_controller src/vector_field_control.cpp)
+target_include_directories(vector_field_controller PRIVATE
+  $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>)
 ament_target_dependencies(vector_field_controller
   rclcpp
   std_msgs
@@ -110,6 +112,7 @@ install(TARGETS
 
 install(PROGRAMS
   scripts/robot_simulator.py
+  scripts/avoidance_sim.py
   DESTINATION lib/${PROJECT_NAME}
 )
 
@@ -120,6 +123,13 @@ install(PROGRAMS
 
 install(PROGRAMS
   src/follower_control.py
+  src/follower_math.py
+  src/FollowerControlState.py
+  src/localization_guard.py
+  src/picture_taker.py
+  src/picture_rules.py
+  src/capture_delivery.py
+  src/follower_fsm.py
   DESTINATION lib/${PROJECT_NAME}
 )
 
@@ -158,9 +168,40 @@ ament_export_dependencies(
 
 # Enable linting if testing is enabled
 if(BUILD_TESTING)
+  # Obstacle field: unit tests and closed-loop avoidance scenarios.
+  find_package(ament_cmake_gtest REQUIRED)
+  ament_add_gtest(test_obstacle_field test/test_obstacle_field.cpp)
+  target_include_directories(test_obstacle_field PRIVATE
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>)
+  find_package(ament_cmake_pytest REQUIRED)
+  ament_add_pytest_test(test_localization_guard test/test_localization_guard.py)
+  ament_add_pytest_test(test_follower_math test/test_follower_math.py)
+  # Real nodes in a closed loop against scripts/avoidance_sim.py (~2 min).
+  ament_add_pytest_test(test_closed_loop_avoidance test/test_closed_loop_avoidance.py
+    TIMEOUT 400)
+  find_package(ament_cmake_pytest REQUIRED)
   find_package(ament_lint_auto REQUIRED)
   ament_lint_auto_find_test_dependencies()
+  ament_add_pytest_test(
+    test_launch_frame_prefixing
+    test/test_launch_frame_prefixing.py
+  )
+  ament_add_pytest_test(
+    test_picture_rules
+    test/test_picture_rules.py
+  )
+  ament_add_pytest_test(
+    test_picture_taker_launch
+    test/test_picture_taker_launch.py
+  )
+  ament_add_pytest_test(
+    test_picture_return
+    test/test_picture_return.py
+  )
+  ament_add_pytest_test(
+    test_follower_fsm
+    test/test_follower_fsm.py
+  )
 endif()
 
 ament_package()
-

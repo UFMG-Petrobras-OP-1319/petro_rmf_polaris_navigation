@@ -1,12 +1,21 @@
 #!/usr/bin/env python3
 
 import math
+import time
+
+from follower_math import unicycle_command
+from localization_guard import localization_ready
 
 from FollowerControlState import FollowerControlState
+from follower_fsm import apply_control_request
+from follower_fsm import is_external_command_fresh
+from follower_fsm import parse_control_request
+from follower_fsm import vector_starts_control
 import numpy as np
 import rclpy
 from rclpy.duration import Duration
 from rclpy.node import Node
+from rclpy.signals import SignalHandlerOptions
 from rclpy.qos import QoSDurabilityPolicy
 from rclpy.qos import QoSHistoryPolicy
 from rclpy.qos import QoSProfile
@@ -43,29 +52,35 @@ class VectorFollowerNode(Node):
         self.declare_parameter('distancia_ponto_controle', 0.15)
         self.declare_parameter('const_vel', 0.3)
         self.declare_parameter('const_omega', 2.0)
-        self.declare_parameter('stuck_timeout', 3.0)
-        self.declare_parameter('escape_duration', 2.0)
-        self.declare_parameter('noise_magnitude', 0.4)
+        # Scale v and omega together at the limits (keeps the field's curvature).
+        self.declare_parameter('preserve_curvature', True)
+        # A vector older than this is not followed (the controller publishes at 20 Hz).
+        self.declare_parameter('vector_timeout_sec', 0.5)
         self.declare_parameter('control_period', 0.05)
-        self.declare_parameter('cmd_vel_topic', "/cmd_vel")
-        self.declare_parameter('vec_to_follow_topic', "/vec_to_follow")
-        self.declare_parameter('pose_topic', "/Odometry")
+        self.declare_parameter('cmd_vel_topic', "cmd_vel")
+        self.declare_parameter('vec_to_follow_topic', "vec_to_follow")
+        self.declare_parameter('pose_topic', "Odometry")
         self.declare_parameter('pose_topic_type', "TFMessage")
         self.declare_parameter('tf_robot_pose', "body")
         self.declare_parameter('tf_inertial_link', "camera_init")
-        self.declare_parameter('orient_point_topic', "/orient_target")
+        self.declare_parameter('orient_point_topic', "orient_target")
         self.declare_parameter('kp_orient', 1.0)
         self.declare_parameter('kp_pos', 1.0)
-        self.declare_parameter('stop_robot_topic', "/stop_robot")
-        self.declare_parameter('stop_control_topic', "/stop_control")
-        self.declare_parameter('clear_planner_service', "/clear_planner")
+        self.declare_parameter('stop_robot_topic', "stop_robot")
+        self.declare_parameter('stop_control_topic', "stop_control")
+        self.declare_parameter('clear_planner_service', "clear_planner")
+        # Empty topic preserves existing AMCL/simulation behavior.
+        self.declare_parameter('localization_status_topic', '')
+        self.declare_parameter('localization_status_timeout_sec', 1.0)
+        self.declare_parameter('localization_pose_timeout_sec', 0.5)
+        self.declare_parameter('external_cmd_vel_topic', "cmd_vel_external")
+        self.declare_parameter('external_cmd_timeout', 0.25)
 
         self.distancia_ponto_controle = self.get_parameter('distancia_ponto_controle').get_parameter_value().double_value
         self.const_vel = self.get_parameter('const_vel').get_parameter_value().double_value
         self.const_omega = self.get_parameter('const_omega').get_parameter_value().double_value
-        self.STUCK_TIMEOUT = self.get_parameter('stuck_timeout').get_parameter_value().double_value
-        self.ESCAPE_DURATION = self.get_parameter('escape_duration').get_parameter_value().double_value
-        self.NOISE_MAGNITUDE = self.get_parameter('noise_magnitude').get_parameter_value().double_value
+        self.preserve_curvature = self.get_parameter('preserve_curvature').value
+        self.vector_timeout = self.get_parameter('vector_timeout_sec').value
         self.timer_period = self.get_parameter('control_period').get_parameter_value().double_value
         if self.timer_period <= 0.0:
             self.get_logger().warn("control_period must be positive; using 0.05s.")
@@ -82,6 +97,27 @@ class VectorFollowerNode(Node):
         self.stop_robot_topic = self.get_parameter('stop_robot_topic').get_parameter_value().string_value
         self.stop_control_topic = self.get_parameter('stop_control_topic').get_parameter_value().string_value
         self.clear_planner_service_name = self.get_parameter('clear_planner_service').get_parameter_value().string_value
+        self.external_cmd_vel_topic = self.get_parameter('external_cmd_vel_topic').get_parameter_value().string_value
+        self.external_cmd_timeout = self.get_parameter('external_cmd_timeout').get_parameter_value().double_value
+        if self.external_cmd_timeout <= 0.0:
+            self.get_logger().warn("external_cmd_timeout must be positive; using 0.25s.")
+            self.external_cmd_timeout = 0.25
+
+        self.localization_status_topic = self.get_parameter('localization_status_topic').value
+        self.localization_status_timeout = self.get_parameter('localization_status_timeout_sec').value
+        self.localization_pose_timeout = self.get_parameter('localization_pose_timeout_sec').value
+        self._localization_status = None
+        self._localization_status_received = None
+        self._localization_pose_received = None
+        self._localization_pose_stamp = None
+        if self.localization_status_topic:
+            if self.pose_topic_type != 'Odometry':
+                raise ValueError('Localization status guard requires Odometry poses')
+            if not all(math.isfinite(v) and v > 0 for v in (
+                    self.localization_status_timeout, self.localization_pose_timeout)):
+                raise ValueError('Localization guard timeouts must be finite and positive')
+            self.create_subscription(String, self.localization_status_topic,
+                                     self._localization_status_callback, 10)
 
         # ## TF2 Listener ##
         if self.pose_topic_type == "TFMessage":
@@ -131,9 +167,12 @@ class VectorFollowerNode(Node):
         )
         self.create_subscription(
             PoseStamped, self.orient_point_topic, self._orient_target_cb, one_shot_qos)
-        self.create_subscription(Bool, self.stop_robot_topic, self._stop_robot_cb, 10)
+        self.create_subscription(String, self.stop_robot_topic, self._stop_robot_cb, 10)
         self.create_subscription(
             String, self.stop_control_topic, self._stop_control_cb, one_shot_qos)
+        # Velocity commands from another controller, forwarded only in EXTERNAL.
+        self.create_subscription(
+            Twist, self.external_cmd_vel_topic, self._external_cmd_cb, 10)
 
         # ## Service client for clearing the planner ##
         self.clear_planner_client = self.create_client(Trigger, self.clear_planner_service_name)
@@ -147,13 +186,13 @@ class VectorFollowerNode(Node):
 
         # ## State variables ##
         self.current_vector = None
+        self.current_vector_time = None
         self.theta = None
-        self.stuck_timer = 0.0
-        self.escape_timer = 0.0
-        self.escape_vector = np.array([0.0, 0.0])
         self.orient_target = None
         self.robot_x = None
         self.robot_y = None
+        self.external_cmd = None
+        self.external_cmd_received_sec = None
 
         # ## Control timer ##
         self.timer = self.create_timer(self.timer_period, self.control_loop)
@@ -171,9 +210,15 @@ class VectorFollowerNode(Node):
     def vector_callback(self, msg):
         """Store the latest desired velocity vector and trigger STOPPED→CONTROL_POSITION."""
         self.current_vector = msg
-        if self.state == FollowerControlState.STOPPED:
+        self.current_vector_time = self.get_clock().now()
+        if vector_starts_control(self.state):
             self.state = FollowerControlState.CONTROL_POSITION
             self.get_logger().info("FSM: STOPPED → CONTROL_POSITION")
+
+    def _external_cmd_cb(self, msg: Twist):
+        """Store the latest external velocity command with its arrival time."""
+        self.external_cmd = msg
+        self.external_cmd_received_sec = self.get_clock().now().nanoseconds / 1e9
 
     def _stop_robot_cb(self, msg: Bool):
         """Set the stop-robot flag; transition is processed in the control loop."""
@@ -182,19 +227,15 @@ class VectorFollowerNode(Node):
 
     def _stop_control_cb(self, msg: String):
         """Store the latest explicit, idempotent follower control state."""
-        command = msg.data.strip()
-        valid_commands = {
-            FollowerControlState.CONTROL_POSITION.value,
-            FollowerControlState.ALIGN_YAW.value,
-        }
-        if command not in valid_commands:
+        requested_state = parse_control_request(msg.data)
+        if requested_state is None:
             self.get_logger().warn(
                 f"Ignoring invalid control state '{msg.data}' on "
-                f"{self.stop_control_topic}; expected CONTROL_POSITION or ALIGN_YAW."
+                f"{self.stop_control_topic}; expected CONTROL_POSITION, "
+                "ALIGN_YAW, HOLD or EXTERNAL."
             )
             return
 
-        requested_state = FollowerControlState(command)
         pending_before = self._requested_control_state
         self._requested_control_state = requested_state
         self.control_state_rx_count += 1
@@ -216,7 +257,28 @@ class VectorFollowerNode(Node):
         self.robot_x = msg.pose.pose.position.x
         self.robot_y = msg.pose.pose.position.y
 
+    def _localization_status_callback(self, msg):
+        self._localization_status = msg.data
+        self._localization_status_received = time.monotonic()
+
+    def _localization_ready(self):
+        if not self.localization_status_topic:
+            return True
+        if any(value is None for value in (
+                self._localization_status_received, self._localization_pose_received,
+                self._localization_pose_stamp)):
+            return False
+        now = time.monotonic()
+        return localization_ready(
+            self._localization_status,
+            now - self._localization_status_received,
+            now - self._localization_pose_received,
+            self.get_clock().now().nanoseconds / 1e9 - self._localization_pose_stamp,
+            self.localization_status_timeout, self.localization_pose_timeout)
+
     def Odometry_callback(self, msg: Odometry):
+        self._localization_pose_received = time.monotonic()
+        self._localization_pose_stamp = msg.header.stamp.sec + msg.header.stamp.nanosec / 1e9
         orientation_q = msg.pose.pose.orientation
         self.theta = quaternion_to_euler_yaw(orientation_q)
         self.robot_x = msg.pose.pose.position.x
@@ -253,6 +315,7 @@ class VectorFollowerNode(Node):
 
         CONTROL_POSITION → STOPPED: also calls clear_planner (discards the path reference).
         ALIGN_YAW → STOPPED: only clears the yaw reference, no planner interaction.
+        HOLD → STOPPED: no planner interaction (the planner was cleared on entry).
         """
         prev_state = self.state
         self.state = FollowerControlState.STOPPED
@@ -268,11 +331,78 @@ class VectorFollowerNode(Node):
                 )
         self.get_logger().info(f"FSM: {prev_state.value} → STOPPED (stop_robot received)")
 
+    def _clear_planner(self):
+        if self.clear_planner_client.service_is_ready():
+            self.clear_planner_client.call_async(Trigger.Request())
+        else:
+            self.get_logger().warn(
+                f"clear_planner service '{self.clear_planner_service_name}' not available; skipping."
+            )
+
+    def _enter_external(self):
+        """Hand the base to the external controller without stale references.
+
+        The path is cleared so the vector field cannot pull the robot back to
+        its previous goal once the external controller goes quiet.
+        """
+        previous_state = self.state
+        self.state = FollowerControlState.EXTERNAL
+        self.current_vector = None
+        self.orient_target = None
+        self.external_cmd = None
+        self.external_cmd_received_sec = None
+        self.cmd_vel_publisher.publish(Twist())
+        if previous_state != FollowerControlState.EXTERNAL:
+            self._clear_planner()
+        self.control_state_applied_count += 1
+        self.get_logger().info(
+            "[FOLLOWER_CONTROL_STATE_APPLIED] "
+            f"applied_count={self.control_state_applied_count} "
+            f"requested={FollowerControlState.EXTERNAL.value} "
+            f"state_before={previous_state.value} state_after={self.state.value} "
+            f"transitioned={previous_state != self.state}"
+        )
+
+    def _handle_external_control(self) -> bool:
+        """Run EXTERNAL independently of pose availability.
+
+        Returns True when this tick was fully handled here.
+        """
+        if self._requested_control_state == FollowerControlState.EXTERNAL:
+            self._requested_control_state = None
+            self._enter_external()
+
+        if self.state != FollowerControlState.EXTERNAL:
+            return False
+
+        if self._stop_robot_flag:
+            self._stop_robot_flag = False
+            self._do_stop_robot()
+            return True
+
+        if self._requested_control_state is not None:
+            # CONTROL_POSITION / ALIGN_YAW / HOLD leave EXTERNAL in the regular path.
+            return False
+
+        self._run_external()
+        return True
+
     # ------------------------------------------------------------------ #
     #  Control loop                                                        #
     # ------------------------------------------------------------------ #
 
     def control_loop(self):
+        if self._handle_external_control():
+            return
+
+        # Publish a stop every cycle while inhibited. Keep task/FSM requests
+        # pending; fresh localization permits the existing task to continue.
+        if not self._localization_ready():
+            self.cmd_vel_publisher.publish(Twist())
+            self.get_logger().warn('Velocity inhibited: localization missing, lost or stale',
+                                   throttle_duration_sec=2)
+            return
+
         # --- Update pose from TF when applicable ---
         if self.pose_topic_type == "TFMessage":
             if not self._update_theta_from_tf():
@@ -296,30 +426,35 @@ class VectorFollowerNode(Node):
             self._stop_robot_flag = False
             self._do_stop_robot()
 
-        # STOPPED remains controlled by /stop_robot and vector availability. Keep
+        # STOPPED remains controlled by stop_robot and vector availability. Keep
         # the latest requested mode pending until the follower is active again.
-        if (
-            self._requested_control_state is not None
-            and self.state != FollowerControlState.STOPPED
-        ):
+        # EXTERNAL requests are applied earlier by _handle_external_control().
+        next_state = None
+        if self._requested_control_state is not None:
+            next_state = apply_control_request(
+                self.state, self._requested_control_state)
+        if next_state is not None:
             requested_state = self._requested_control_state
             self._requested_control_state = None
             previous_state = self.state
 
             if (
-                requested_state == FollowerControlState.ALIGN_YAW
+                next_state == FollowerControlState.ALIGN_YAW
                 and self.state != FollowerControlState.ALIGN_YAW
+                and self.state != FollowerControlState.HOLD
             ):
-                self.state = requested_state
+                self.state = next_state
                 self.current_vector = None
-                if self.clear_planner_client.service_is_ready():
-                    self.clear_planner_client.call_async(Trigger.Request())
-                else:
-                    self.get_logger().warn(
-                        f"clear_planner service '{self.clear_planner_service_name}' not available; skipping."
-                    )
-            elif requested_state == FollowerControlState.CONTROL_POSITION:
-                self.state = requested_state
+                self._clear_planner()
+            elif (
+                next_state == FollowerControlState.HOLD
+                and self.state != FollowerControlState.HOLD
+            ):
+                self.state = next_state
+                self.current_vector = None
+                self._clear_planner()
+            elif next_state == FollowerControlState.CONTROL_POSITION:
+                self.state = next_state
 
             self.control_state_applied_count += 1
             self.get_logger().info(
@@ -341,9 +476,26 @@ class VectorFollowerNode(Node):
         elif self.state == FollowerControlState.CONTROL_POSITION:
             self._run_control_position()
 
+        elif self.state == FollowerControlState.HOLD:
+            self.cmd_vel_publisher.publish(Twist())
+
     # ------------------------------------------------------------------ #
     #  State behaviours                                                    #
     # ------------------------------------------------------------------ #
+
+    def _run_external(self):
+        """Forward a fresh external command; hold zero velocity otherwise.
+
+        The watchdog matters because the simulated DiffDrive base keeps its
+        last command indefinitely.
+        """
+        now_sec = self.get_clock().now().nanoseconds / 1e9
+        if is_external_command_fresh(
+            self.external_cmd_received_sec, now_sec, self.external_cmd_timeout
+        ):
+            self.cmd_vel_publisher.publish(self.external_cmd)
+        else:
+            self.cmd_vel_publisher.publish(Twist())
 
     def _run_align_yaw(self):
         """P controller that rotates the robot to face orient_target."""
@@ -375,36 +527,20 @@ class VectorFollowerNode(Node):
             )
             return
 
-        dt = self.timer_period
+        age = (self.get_clock().now() - self.current_vector_time).nanoseconds / 1e9
+        if age > self.vector_timeout:
+            # The controller went silent: do not keep driving its last vector.
+            self.cmd_vel_publisher.publish(Twist())
+            self.get_logger().warn(
+                f"CONTROL_POSITION: vector on {self.vec_to_follow_topic} is {age:.1f}s old; stopped.",
+                throttle_duration_sec=2,
+            )
+            return
 
-        x_dot = self.current_vector.x
-        y_dot = self.current_vector.y
-        psi_des = np.array([x_dot, y_dot])
-
-        if self.escape_timer > 0.0:
-            psi_des += self.escape_vector
-            self.escape_timer = max(0.0, self.escape_timer - dt)
-            if self.escape_timer == 0.0:
-                self.get_logger().info("Manobra de escape concluída.")
-
-        c, s = np.cos(self.theta), np.sin(self.theta)
-        x_dot_global = psi_des[0]
-        y_dot_global = psi_des[1]
-
-        # kp_pos scales the linear velocity command from the feedback-linearization law
-        V_final = self.kp_pos * (x_dot_global * c + y_dot_global * s)
-        w_final = (1 / self.distancia_ponto_controle) * (-x_dot_global * s + y_dot_global * c)
-
-        velocidade_desejada_significativa = np.linalg.norm(psi_des) > 0.1
-        velocidade_final_nula = abs(V_final) < 0.05
-
-        if velocidade_desejada_significativa and velocidade_final_nula and self.escape_timer == 0.0:
-            self.stuck_timer += dt
-        else:
-            self.stuck_timer = 0.0
-
-        V_final = np.clip(V_final, -self.const_vel, self.const_vel)
-        w_final = np.clip(w_final, -self.const_omega, self.const_omega)
+        V_final, w_final = unicycle_command(
+            self.current_vector.x, self.current_vector.y, self.theta,
+            self.distancia_ponto_controle, self.kp_pos, self.const_vel, self.const_omega,
+            self.preserve_curvature)
 
         twist_msg = Twist()
         twist_msg.linear.x = V_final
@@ -413,16 +549,19 @@ class VectorFollowerNode(Node):
 
 
 def main(args=None):
-    rclpy.init(args=args)
+    # Handle Ctrl-C here instead of in rclpy, so the context is still valid
+    # and the final zero cmd_vel below is actually sent.
+    rclpy.init(args=args, signal_handler_options=SignalHandlerOptions.NO)
     node = VectorFollowerNode()
     try:
         rclpy.spin(node)
     except KeyboardInterrupt:
         pass
     finally:
-        node.cmd_vel_publisher.publish(Twist())
+        if rclpy.ok():
+            node.cmd_vel_publisher.publish(Twist())
         node.destroy_node()
-        rclpy.shutdown()
+        rclpy.try_shutdown()
 
 
 if __name__ == '__main__':
