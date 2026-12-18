@@ -560,6 +560,28 @@ inline double governHeading(
   return scale;
 }
 
+// navigation_status of the point-set controller, most significant first:
+// BLOCKED (holding for a blocked path), STOPPED (governor at zero forward speed,
+// an obstacle at the stop gap), AVOIDING (deflecting around an obstacle),
+// SLOWED (governor limiting forward speed, an obstacle within the caution gap),
+// FOLLOWING otherwise.
+inline const char * pointSetStatus(bool blocked, double governor_scale, bool avoiding)
+{
+  if (blocked) {
+    return "BLOCKED";
+  }
+  if (governor_scale <= 0.0) {
+    return "STOPPED";
+  }
+  if (avoiding) {
+    return "AVOIDING";
+  }
+  if (governor_scale < 1.0) {
+    return "SLOWED";
+  }
+  return "FOLLOWING";
+}
+
 // Cumulative arc length at each path point.
 inline std::vector<double> arcLengths(const std::vector<Vec2> & path)
 {
