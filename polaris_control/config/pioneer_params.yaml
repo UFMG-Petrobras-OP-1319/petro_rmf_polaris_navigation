@@ -16,9 +16,31 @@ controller:
     is_path_closed_service_name: "is_path_closed"
 
     flag_follow_obstacle: true
+    # Simulation avoids, slows and stops like the Scout (point_set mode on
+    # closest_obstacle_detector's obstacle_points, reported on
+    # navigation_status). The physical Pioneer keeps closest_point mode until
+    # it is trialled: see `hardware`.
+    obstacle_mode: "point_set"
     lambda: 0.6
-    switch_dist: 0.6
-    switch_dist_outer: 0.9
+    switch_dist: 0.8
+    switch_dist_outer: 1.1
+    control_point_offset: 0.15          # follower distancia_ponto_controle
+    # Simulated Pioneer 3-AT: wheels reach 0.245 m ahead of base_link and
+    # 0.216 m to each side; 1-2 cm margin as on the Scout.
+    corridor_half_width: 0.23
+    governor_enabled: true
+    governor_half_width: 0.23
+    governor_body_extent: 0.26
+    governor_stop_gap: 0.08
+    governor_caution_gap: 0.45
+    blocked_enabled: true
+    blocked_timeout: 20.0
+    blocked_min_progress: 0.10
+    blocked_resume_delay: 2.0
+    hardware:
+      obstacle_mode: "closest_point"
+      switch_dist: 0.6
+      switch_dist_outer: 0.9
     goal_tolerance: 0.15
     goal_hysteresis: 0.22
     slowdown_radius: 0.6

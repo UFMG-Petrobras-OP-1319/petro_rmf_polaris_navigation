@@ -636,3 +636,33 @@ TEST(Supervisor, BlocksOnlyWhenPathBlockedAndResumesAfterClear)
   EXPECT_TRUE(sv.update(bp, false, 24.0, 6.5));
   EXPECT_FALSE(sv.update(bp, false, 25.0, 7.0));   // clear for 2 s
 }
+
+TEST(Status, MostSignificantReactionWins)
+{
+  EXPECT_STREQ("FOLLOWING", of::pointSetStatus(false, 1.0, false));
+  EXPECT_STREQ("SLOWED", of::pointSetStatus(false, 0.4, false));
+  EXPECT_STREQ("AVOIDING", of::pointSetStatus(false, 0.4, true));
+  EXPECT_STREQ("STOPPED", of::pointSetStatus(false, 0.0, true));
+  EXPECT_STREQ("BLOCKED", of::pointSetStatus(true, 0.0, true));
+  EXPECT_STREQ("BLOCKED", of::pointSetStatus(true, 1.0, false));
+}
+
+TEST(Status, GovernorScaleSetsSlowedAndStopped)
+{
+  of::GovernorParams gp;
+  gp.enabled = true;
+  gp.half_width = 0.30;
+  gp.body_extent = 0.32;
+  gp.stop_gap = 0.08;
+  gp.caution_gap = 0.45;
+  const Vec2 center{0.0, 0.0};
+  const Vec2 heading{1.0, 0.0};
+  auto status = [&](double obstacle_x) {
+      Vec2 field{1.0, 0.0};
+      const double scale = of::governHeading(field, center, heading, {{obstacle_x, 0.0}}, gp);
+      return std::string(of::pointSetStatus(false, scale, false));
+    };
+  EXPECT_EQ("FOLLOWING", status(0.32 + 1.0));   // gap 1.0 m: beyond the caution gap
+  EXPECT_EQ("SLOWED", status(0.32 + 0.25));     // gap 0.25 m: inside it
+  EXPECT_EQ("STOPPED", status(0.32 + 0.05));    // gap 0.05 m: at the stop gap
+}

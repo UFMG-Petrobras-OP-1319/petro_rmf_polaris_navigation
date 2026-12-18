@@ -499,8 +499,9 @@ private:
         }
         auto scheduled = applyGoalSpeedSchedule({field.x, field.y});
         field = {scheduled.first, scheduled.second};
+        double scale = 1.0;
         if (active) {
-            const double scale = of::governHeading(field, center, heading, governorPoints(), governor_params_);
+            scale = of::governHeading(field, center, heading, governorPoints(), governor_params_);
             if (scale < 1.0) {
                 RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000,
                     "Obstacle close ahead: forward speed limited to %.0f%%.", 100.0 * scale);
@@ -513,11 +514,7 @@ private:
             progress_.reset();
             supervisor_.reset();
         }
-        if (supervisor_.blocked()) {
-            publishStatus("BLOCKED");
-        } else {
-            publishStatus(avoiding ? "AVOIDING" : "FOLLOWING");
-        }
+        publishStatus(of::pointSetStatus(supervisor_.blocked(), scale, avoiding));
         visualizeCommand(field.x, field.y);
         return makeCommand(field.x, field.y);
     }
