@@ -20,7 +20,6 @@
   <!-- 2. Build System Dependencies -->
   <!-- ============================================== -->
   <buildtool_depend>ament_cmake</buildtool_depend>
-  <buildtool_depend>ament_cmake_auto</buildtool_depend>
 
   <!-- ============================================== -->
   <!-- 3. Core ROS Dependencies -->
@@ -31,11 +30,16 @@
   <depend>nav_msgs</depend>
   <depend>std_srvs</depend>
   <depend>std_msgs</depend>
+  <depend>tf2</depend>
+  <depend>tf2_geometry_msgs</depend>
+  <depend>tf2_msgs</depend>
+  <depend>tf2_ros</depend>
 
   <!-- ============================================== -->
   <!-- 4. Math/Utility Dependencies -->
   <!-- ============================================== -->
   <depend>eigen3_cmake_module</depend>
+  <depend>eigen</depend>
 
   <!-- ============================================== -->
   <!-- 5. Execution Dependencies -->
